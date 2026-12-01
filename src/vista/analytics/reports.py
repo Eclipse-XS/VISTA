@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import os
+import platform
+import sys
 from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -14,11 +21,48 @@ from scipy import stats as scipy_stats
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from vista.analytics.duckdb_runner import QueryExecutionResult, warehouse_db_path
-from vista.config import VistaConfig
+from vista.analytics.duckdb_runner import (
+    QueryExecutionResult,
+    classify_sql_domain,
+    compute_analytical_sql_revision,
+    compute_dbt_project_revision,
+    compute_report_generator_revision,
+    warehouse_db_path,
+)
+from vista.config import VistaConfig, dependency_environment_fingerprint
 from vista.logging import get_logger
+from vista.storage.base import sha256_file
 
 log = get_logger(__name__)
+
+ANALYTICAL_RUN_MANIFEST_VERSION = "analytical_run_v1"
+
+
+def _canonicalize_cell(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, Decimal):
+        v = float(v)
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "__NaN__"
+        if math.isinf(v):
+            return "__+Inf__" if v > 0 else "__-Inf__"
+        normalized = 0.0 if v == 0.0 else round(v, 10)
+        return normalized
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return str(v)
+
+
+def _canonical_query_digest(qr: QueryExecutionResult) -> str:
+    payload = {
+        "sql_file": qr.sql_file,
+        "columns": list(qr.columns),
+        "rows": [[_canonicalize_cell(c) for c in row] for row in qr.rows],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _md_table(columns: list[str], rows: list[tuple[Any, ...]], max_rows: int = 80) -> str:
@@ -99,17 +143,53 @@ def generate_eda_figures_and_reports(
     sql_results: dict[str, QueryExecutionResult],
     *,
     snapshot_id: str | None = None,
+    snapshot_dir: Path | None = None,
     manifest_sha256: str | None = None,
     telemetry_meta: dict[str, Any] | None = None,
+    db_path: Path | None = None,
+    output_reports_dir: Path | None = None,
+    output_figures_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Generate genuine matplotlib figures and EDA / Data Quality reports from real Gold/dbt data."""
-    db_path = warehouse_db_path(cfg)
-    fig_dir = cfg.project_root / "analytics" / "figures"
-    rep_dir = cfg.project_root / "analytics" / "reports"
+    """Generate verifiable matplotlib figures, Markdown reports, and an analytical run manifest."""
+    resolved_snap_dir: Path | None = None
+    if snapshot_dir is not None:
+        resolved_snap_dir = snapshot_dir.resolve()
+    elif snapshot_id is not None:
+        cand = (cfg.local_gold_dir / "mvtec_3d_ad" / "snapshots" / snapshot_id).resolve()
+        if cand.is_dir():
+            resolved_snap_dir = cand
+
+    snap_manifest: dict[str, Any] = {}
+    if resolved_snap_dir is not None and (resolved_snap_dir / "manifest.json").is_file():
+        snap_manifest = json.loads((resolved_snap_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    eff_snapshot_id = snapshot_id or str(snap_manifest.get("snapshot_id") or "UNSPECIFIED")
+    eff_manifest_sha = manifest_sha256 or (
+        sha256_file(resolved_snap_dir / "manifest.json")
+        if resolved_snap_dir is not None and (resolved_snap_dir / "manifest.json").is_file()
+        else "UNSPECIFIED"
+    )
+    eff_contract_version = str(snap_manifest.get("contract_version") or "unknown")
+    eff_dataset_version = str(snap_manifest.get("dataset_version") or cfg.dataset_version)
+    eff_prep_version = str(snap_manifest.get("preprocessing_version") or cfg.preprocessing.version)
+    eff_prep_hash = str(snap_manifest.get("preprocessing_config_hash") or cfg.preprocessing.config_hash)
+    snap_prov = snap_manifest.get("provenance") or {}
+    eff_fg_method = str(snap_prov.get("foreground_strategy_version") or cfg.quality.fg_method_version)
+    eff_val_hash = str(snap_prov.get("validation_config_hash") or cfg.validation.config_hash)
+    eff_qual_hash = str(snap_prov.get("quality_config_hash") or cfg.quality.config_hash)
+
+    resolved_db_path = (
+        db_path.resolve()
+        if db_path is not None
+        else warehouse_db_path(cfg).resolve()
+    )
+    fig_dir = (output_figures_dir or (cfg.project_root / "analytics" / "figures")).resolve()
+    rep_dir = (output_reports_dir or (cfg.project_root / "analytics" / "reports")).resolve()
     fig_dir.mkdir(parents=True, exist_ok=True)
     rep_dir.mkdir(parents=True, exist_ok=True)
+    fig_rel_prefix = os.path.relpath(fig_dir, rep_dir).replace("\\", "/")
 
-    con = duckdb.connect(str(db_path), read_only=True)
+    con = duckdb.connect(str(resolved_db_path), read_only=True)
     try:
         rows = con.execute(
             """
@@ -145,7 +225,7 @@ def generate_eda_figures_and_reports(
              AND q.preprocessing_version = ?
              AND q.config_hash = ?
             """,
-            [cfg.preprocessing.version, cfg.preprocessing.config_hash],
+            [eff_prep_version, eff_prep_hash],
         ).fetchall()
 
         norm_rows = con.execute(
@@ -675,27 +755,139 @@ def generate_eda_figures_and_reports(
             return f"### {title}\n\n_Query `{fname}` was not executed._\n"
         return f"### {title}\n\nSource SQL: `analytics/sql/{fname}`\n\n{_md_table(qr.columns, qr.rows)}\n"
 
-    tel_cutoff = (telemetry_meta or {}).get("telemetry_cutoff_utc", now_iso)
+    tel_cutoff = (telemetry_meta or {}).get(
+        "telemetry_cutoff_utc",
+        str(snap_manifest.get("telemetry_cutoff_utc") or now_iso),
+    )
+    tel_source = str((telemetry_meta or {}).get("telemetry_dir") or (resolved_snap_dir or "UNSPECIFIED"))
     tel_issues = (telemetry_meta or {}).get("consistency_issues", [])
+
+    dbt_rev = compute_dbt_project_revision(cfg.project_root)
+    sql_rev = compute_analytical_sql_revision(cfg.project_root)
+    rep_rev = compute_report_generator_revision(cfg.project_root)
+
+    domain_a_digests: dict[str, str] = {}
+    domain_a_row_counts: dict[str, int] = {}
+    domain_b_digests: dict[str, str] = {}
+    domain_b_row_counts: dict[str, int] = {}
+    for fname in sorted(sql_results.keys()):
+        qr = sql_results[fname]
+        dig = _canonical_query_digest(qr)
+        if classify_sql_domain(fname) == "domain_b_mutable_operational_telemetry":
+            domain_b_digests[fname] = dig
+            domain_b_row_counts[fname] = len(qr.rows)
+        else:
+            domain_a_digests[fname] = dig
+            domain_a_row_counts[fname] = len(qr.rows)
+
+    dataset_metrics_payload = {
+        "gold_snapshot_id": eff_snapshot_id,
+        "gold_manifest_sha256": eff_manifest_sha,
+        "dataset_version": eff_dataset_version,
+        "preprocessing_version": eff_prep_version,
+        "preprocessing_config_hash": eff_prep_hash,
+        "total_samples": total_samples,
+        "validation_counts": {
+            "PASS": pass_count,
+            "WARN": warn_count,
+            "QUARANTINE": quar_count,
+            "FAIL": fail_count,
+        },
+        "train_leak_check": int(train_leak_check),
+        "train_partition_counts": [[str(sp), int(cnt)] for sp, cnt in train_partition_counts],
+        "normalization_provenance": [[_canonicalize_cell(c) for c in nr] for nr in norm_rows],
+        "domain_a_query_digests": domain_a_digests,
+    }
+    dataset_metrics_sha256 = hashlib.sha256(
+        json.dumps(dataset_metrics_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    telemetry_metrics_payload = {
+        "domain_b_query_digests": domain_b_digests,
+        "stage_perf_rows": [[_canonicalize_cell(c) for c in sr] for sr in stage_perf_rows],
+        "consistency_issues": list(tel_issues),
+    }
+    telemetry_metrics_sha256 = hashlib.sha256(
+        json.dumps(telemetry_metrics_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    run_manifest: dict[str, Any] = {
+        "manifest_schema_version": ANALYTICAL_RUN_MANIFEST_VERSION,
+        "gold_snapshot_id": eff_snapshot_id,
+        "gold_manifest_sha256": eff_manifest_sha,
+        "gold_contract_version": eff_contract_version,
+        "dataset_version": eff_dataset_version,
+        "preprocessing_version": eff_prep_version,
+        "preprocessing_config_hash": eff_prep_hash,
+        "foreground_strategy_version": eff_fg_method,
+        "validation_config_hash": eff_val_hash,
+        "quality_config_hash": eff_qual_hash,
+        "telemetry_snapshot_or_cutoff": {
+            "telemetry_cutoff_utc": tel_cutoff,
+            "telemetry_source": tel_source,
+            "consistency_issues": list(tel_issues),
+        },
+        "dbt_project_revision": dbt_rev,
+        "analytical_sql_revision": sql_rev,
+        "report_generator_revision": rep_rev,
+        "execution_environment": {
+            "python_version": sys.version.split()[0],
+            "platform": platform.platform(),
+            "duckdb_version": duckdb.__version__,
+            "dependency_environment_fingerprint": dependency_environment_fingerprint(),
+        },
+        "generated_at": now_iso,
+        "domain_a_immutable_dataset_analytics": {
+            "semantics": "Reproducible strictly from the selected immutable Gold snapshot.",
+            "sql_files": sorted(domain_a_digests.keys()),
+            "row_counts": domain_a_row_counts,
+            "query_digests": domain_a_digests,
+            "total_samples": total_samples,
+            "train_leak_check": int(train_leak_check),
+            "dataset_metrics_sha256": dataset_metrics_sha256,
+        },
+        "domain_b_mutable_operational_telemetry": {
+            "semantics": "Mutable execution history evaluated at the recorded telemetry_cutoff_utc.",
+            "telemetry_cutoff_utc": tel_cutoff,
+            "sql_files": sorted(domain_b_digests.keys()),
+            "row_counts": domain_b_row_counts,
+            "query_digests": domain_b_digests,
+            "consistency_issues": list(tel_issues),
+            "telemetry_metrics_sha256": telemetry_metrics_sha256,
+        },
+        "outputs": {
+            "eda_report": "eda_report.md",
+            "data_quality_report": "data_quality_report.md",
+            "figures": list(generated_figs),
+        },
+        "reproducibility_note": (
+            "Domain A numerical tables and dataset_metrics_sha256 are deterministic across rebuilds "
+            "of the same Gold snapshot and analytical code revisions. Rendered PNG figures are NOT "
+            "claimed to be bitwise-identical across matplotlib/FreeType/OS versions."
+        ),
+    }
 
     eda_md = f"""# VISTA — Exploratory Data Analysis Report (MVTec 3D-AD)
 
 - **Generated (UTC):** `{now_iso}`
-- **Immutable Gold Snapshot ID:** `{snapshot_id or "UNSPECIFIED"}`
-- **Snapshot Manifest SHA-256:** `{manifest_sha256 or "UNSPECIFIED"}`
-- **Telemetry Cutoff (UTC):** `{tel_cutoff}`
-- **Dataset:** `{cfg.dataset_name}` version `{cfg.dataset_version}` (`{cfg.license}`)
-- **Preprocessing Version:** `{cfg.preprocessing.version}` (config hash `{cfg.preprocessing.config_hash}`)
+- **Domain A — Immutable Gold Snapshot ID:** `{eff_snapshot_id}` (`{eff_contract_version}`)
+- **Domain A — Snapshot Manifest SHA-256:** `{eff_manifest_sha}`
+- **Domain A — Deterministic Dataset Metrics Digest (SHA-256):** `{dataset_metrics_sha256}`
+- **Domain B — Mutable Operational Telemetry Cutoff (UTC):** `{tel_cutoff}` (digest `{telemetry_metrics_sha256[:16]}`)
+- **Analytical Code Revisions:** dbt=`{dbt_rev[:16]}`, sql=`{sql_rev[:16]}`, reports=`{rep_rev[:16]}`
+- **Dataset:** `{cfg.dataset_name}` version `{eff_dataset_version}` (`{cfg.license}`)
+- **Preprocessing Version:** `{eff_prep_version}` (config hash `{eff_prep_hash}`, fg=`{eff_fg_method}`)
 - **Ingested Categories Covered ({len(ingested_cats)} of 10):** `{", ".join(ingested_cats) if ingested_cats else "NONE"}`
 - **Total Indexed Samples:** `{total_samples}`
 - **Training Mart Test-Leakage Check (`mart_training_ready_samples` where `split='test'`):** `{train_leak_check}` rows
 - **Training Mart Partitions:** `{", ".join(f"{sp}={cnt}" for sp, cnt in train_partition_counts)}`
 
-> **Methodological Safeguards:**
-> 1. MVTec 3D-AD is a curated academic benchmark; `test` defect proportions reflect benchmark design and **must not** be interpreted as real industrial factory defect rates.
-> 2. All ML-facing normalization parameters (`normalization_artifacts`) are fitted **exclusively on eligible `train` samples** and applied frozen to `validation` and `test`.
-> 3. Foreground masks (`fg_otsu_plane_v1`) are strictly unsupervised (RGB Otsu contrast + 3D border support-plane residual); benchmark ground-truth defect masks are **never** used to compute quality features.
-> 4. Associations below are strictly descriptive/statistical observations, not causal proofs.
+> **Analytical Domain Separation & Methodological Safeguards:**
+> 1. **Domain A (Sections 1–9 & 11)** contains immutable dataset analytics derived solely from Gold snapshot `{eff_snapshot_id}` (reproducible via `vista analytics --snapshot-id {eff_snapshot_id}`). **Domain B (Section 10)** contains mutable operational execution telemetry observed at cutoff `{tel_cutoff}`; these two domains do not share immutability semantics.
+> 2. MVTec 3D-AD is a curated academic benchmark; `test` defect proportions reflect benchmark design and **must not** be interpreted as real industrial factory defect rates.
+> 3. All ML-facing normalization parameters (`normalization_artifacts`) are fitted **exclusively on eligible `train` samples** and applied frozen to `validation` and `test`.
+> 4. Foreground masks (`{eff_fg_method}`) are strictly unsupervised heuristics; benchmark ground-truth defect masks are **never** used to compute quality features.
+> 5. Associations below are strictly descriptive/statistical observations, not causal proofs.
 
 ---
 
@@ -703,7 +895,7 @@ def generate_eda_figures_and_reports(
 
 {_section_for("01_dataset_inventory.sql", "Inventory by Category and Split")}
 
-![Inventory by Category and Split](../figures/01_inventory_by_split.png)
+![Inventory by Category and Split]({fig_rel_prefix}/01_inventory_by_split.png)
 
 ## 2. Cross-Category Comparison: Organic vs Manufactured & Generalization Assessment
 
@@ -719,13 +911,13 @@ The table below tests whether patterns observed in `cable_gland` (strong negativ
 
 {_section_for("11_foreground_vs_global_quality.sql", "Global vs Foreground vs Background Quality Metrics")}
 
-![Global vs Foreground Quality Decomposition](../figures/06_global_vs_foreground_quality.png)
+![Global vs Foreground Quality Decomposition]({fig_rel_prefix}/06_global_vs_foreground_quality.png)
 
-![Missing 3D Point Ratio: Global vs Foreground vs Background](../figures/02_missing_3d_ratio_by_category.png)
+![Missing 3D Point Ratio: Global vs Foreground vs Background]({fig_rel_prefix}/02_missing_3d_ratio_by_category.png)
 
 {_section_for("03_rgb_quality.sql", "Global RGB Photometric Summary by Category and Split")}
 
-![Foreground RGB Photometric Profile](../figures/05_rgb_brightness_vs_contrast.png)
+![Foreground RGB Photometric Profile]({fig_rel_prefix}/05_rgb_brightness_vs_contrast.png)
 
 {_section_for("04_geometry_quality.sql", "3D Geometric Quality by Category")}
 
@@ -741,7 +933,7 @@ Each panel shows 4 deterministically selected real samples per category: (1) hig
 
 {_section_for("12_cross_modal_bg_adjusted.sql", "Foreground vs Global Cross-Modal Correlations (SQL)")}
 
-![Cross-Modal Global vs Foreground RGB vs 3D Missingness](../figures/03_cross_modal_rgb_vs_3d_missing.png)
+![Cross-Modal Global vs Foreground RGB vs 3D Missingness]({fig_rel_prefix}/03_cross_modal_rgb_vs_3d_missing.png)
 
 ### Statistical Correlation Analysis (Spearman, Pearson, 95% Bootstrap CIs, and Partial Spearman)
 
@@ -753,7 +945,7 @@ Partial Spearman controls simultaneously for object footprint (`fg_area_ratio`) 
 
 {_section_for("13_train_test_distribution_shift.sql", "Train vs Validation vs Test Standardized Shifts (SQL)")}
 
-![Train-to-Test vs Train-to-Validation Distribution Shifts](../figures/07_split_distribution_shifts.png)
+![Train-to-Test vs Train-to-Validation Distribution Shifts]({fig_rel_prefix}/07_split_distribution_shifts.png)
 
 ### Two-Sample KS Tests & Retrospective Benchmark Group Decomposition
 
@@ -775,11 +967,13 @@ Note: The `test/good` vs `test/anomalous` columns below are strictly retrospecti
 
 {_section_for("06_defect_distribution.sql", "Defect-Type Distribution in Labeled Benchmark Test Data")}
 
-![Benchmark Test Defect Distribution](../figures/04_benchmark_test_defect_distribution.png)
+![Benchmark Test Defect Distribution]({fig_rel_prefix}/04_benchmark_test_defect_distribution.png)
 
 {_section_for("09_defect_geometry_texture.sql", "Retrospective Defect Type vs Measured Geometry & Texture")}
 
-## 10. Pipeline Stage Execution Performance (Q9)
+## 10. Pipeline Stage Execution Performance (Domain B — Mutable Operational Telemetry, Q9)
+
+> **Operational Telemetry Cutoff:** `{tel_cutoff}` (mutable execution history; distinct from immutable Gold dataset analytics in Sections 1–9 & 11).
 
 {_section_for("07_pipeline_performance.sql", "Authoritative Pipeline Stage Performance (Non-NULL Durations)")}
 
@@ -804,15 +998,17 @@ Note: The `test/good` vs `test/anomalous` columns below are strictly retrospecti
     dq_md = f"""# VISTA — Multimodal Data Quality, Leakage & Operational Telemetry Report
 
 - **Generated (UTC):** `{now_iso}`
-- **Immutable Gold Snapshot ID:** `{snapshot_id or "UNSPECIFIED"}`
-- **Snapshot Manifest SHA-256:** `{manifest_sha256 or "UNSPECIFIED"}`
-- **Operational Telemetry Cutoff (UTC):** `{tel_cutoff}`
+- **Domain A — Immutable Gold Snapshot ID:** `{eff_snapshot_id}` (`{eff_contract_version}`)
+- **Domain A — Snapshot Manifest SHA-256:** `{eff_manifest_sha}`
+- **Domain A — Dataset Metrics Digest (SHA-256):** `{dataset_metrics_sha256}`
+- **Domain B — Operational Telemetry Cutoff (UTC):** `{tel_cutoff}` (digest `{telemetry_metrics_sha256[:16]}`)
+- **Analytical Code Revisions:** dbt=`{dbt_rev[:16]}`, sql=`{sql_rev[:16]}`, reports=`{rep_rev[:16]}`
 - **Telemetry Consistency Audit:** `{"PASS (0 inconsistencies)" if not tel_issues else f"ISSUES: {tel_issues}"}`
-- **Dataset:** `{cfg.dataset_name}` version `{cfg.dataset_version}`
+- **Dataset:** `{cfg.dataset_name}` version `{eff_dataset_version}`
 - **Ingested Categories:** `{", ".join(ingested_cats) if ingested_cats else "NONE"}`
 - **Total Samples Validated:** `{total_samples}`
 
-## 1. Validation Status Breakdown (Q2)
+## 1. Validation Status Breakdown (Domain A — Immutable Dataset Analytics, Q2)
 
 | Status | Sample Count | Share |
 | --- | ---: | ---: |
@@ -831,9 +1027,9 @@ Note: The `test/good` vs `test/anomalous` columns below are strictly retrospecti
   - `evaluation_samples.parquet`: held-out `test` partition explicitly tagged `usage = 'benchmark_evaluation_only'`.
 - **Immutability:** Bronze archives and committed Gold snapshots (`gold/mvtec_3d_ad/snapshots/<snapshot_id>/`) are immutable and SHA-256 verified.
 
-## 3. Authoritative Operational Telemetry Summary
+## 3. Authoritative Operational Telemetry Summary (Domain B — Mutable Operational Telemetry)
 
-Canonical statuses:
+Canonical statuses (evaluated at cutoff `{tel_cutoff}`):
 - Terminal: `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `SKIPPED`
 - Intermediate: `RUNNING`
 - Duration averages exclude `NULL` durations (never coerced to `0`). Historical failures and retries are preserved transparently.
@@ -843,18 +1039,25 @@ Canonical statuses:
 
     eda_path = rep_dir / "eda_report.md"
     dq_path = rep_dir / "data_quality_report.md"
+    run_manifest_path = rep_dir / "analytical_run_manifest.json"
     eda_path.write_text(eda_md, encoding="utf-8")
     dq_path.write_text(dq_md, encoding="utf-8")
+    run_manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True), encoding="utf-8")
 
     log.info(
         "reports_generated",
-        snapshot_id=snapshot_id,
+        snapshot_id=eff_snapshot_id,
         eda_report=str(eda_path),
         dq_report=str(dq_path),
+        analytical_run_manifest=str(run_manifest_path),
+        dataset_metrics_sha256=dataset_metrics_sha256,
         figures=len(generated_figs),
     )
     return {
         "eda_report": str(eda_path),
         "data_quality_report": str(dq_path),
+        "analytical_run_manifest": str(run_manifest_path),
+        "dataset_metrics_sha256": dataset_metrics_sha256,
+        "telemetry_metrics_sha256": telemetry_metrics_sha256,
         "figures": ", ".join(generated_figs),
     }

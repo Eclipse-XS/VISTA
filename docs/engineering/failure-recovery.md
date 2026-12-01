@@ -1,4 +1,4 @@
-# VISTA — Failure Taxonomy, Recovery & Concurrency Controls
+# VISTA — Failure Taxonomy, Snapshot Reconciliation & Disaster Recovery Runbook
 
 ## 1. Typed Storage Error Taxonomy (`src/vista/storage/base.py`, `rclone.py`)
 
@@ -19,28 +19,108 @@ Every remote storage failure is classified into a canonical `StorageErrorCategor
 
 ## 2. Process-Safe Atomic Cache, Archive Security & Disk Budgets
 
-1. **No shared `.part` collisions:** All downloads (`rclone.py`, `local.py`, `recovery.py`) and cache index writes (`budget.py`) stage to `atomic_temp_path(target)` = `.<name>.<pid>.<tid>.<uuid10>.part` before atomic `Path.replace()`.
-2. **Cross-platform interprocess locking:** `interprocess_file_lock()` (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) serializes concurrent downloads and extractions of shared Bronze archives and Silver `.tar` shards across `ProcessPoolExecutor` and PyTorch `DataLoader(num_workers=2/4)`.
+1. **No shared `.part` collisions:** All downloads (`rclone.py`, `local.py`, `recovery.py`), Gold Parquet/pointer writes (`gold_publisher.py`), and cache index writes (`budget.py`) stage to `atomic_temp_path(target)` = `.<name>.<pid>.<tid>.<uuid10>.part` before atomic `Path.replace()`.
+2. **Cross-platform interprocess locking:** `interprocess_file_lock()` (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) serializes concurrent downloads, extractions, snapshot publications, and `LATEST_SNAPSHOT.json` pointer updates.
 3. **Archive security & bomb protection (`recovery.py`):**
    - `validate_archive_member_path()` blocks `..`, absolute paths, Windows drive letters, backslashes, and NUL bytes.
    - `_validate_tarinfo_safe()` rejects symlinks, hardlinks, FIFOs, and device nodes (`ArchiveSecurityError`).
-   - Enforces `MAX_ARCHIVE_MEMBERS = 50,000`, `MAX_MEMBER_BYTES = 512 MiB` (checked against actual streamed bytes, not just tar headers), and `MAX_TOTAL_EXTRACT_BYTES = 8 GiB`.
-4. **Atomic local disk budget reservations & full read-lifecycle worker leases (`budget.py`, `dataset.py`):**
-   - `LocalCacheBudgetManager` enforces `max_local_cache_gb` (default `6.0 GB`) and `min_free_disk_gb` reserved headroom (default `2.0 GB`).
-   - `reserve_space()` atomically checks `current_cache_bytes + active_reserved_bytes + required_bytes <= max_cache_bytes` (and free-disk headroom), evicts eligible `verified_remote=True` non-leased LRU entries if needed, and persists a PID-tracked reservation file under `.reservations/<pid>.<id>.res.json` **before** releasing the interprocess lock so competing downloads in other processes cannot overcommit disk.
-   - `BudgetReservation.reconcile(actual_bytes)` shrinks remaining unmaterialized capacity as files land on disk; `finally:` guarantees release on success, error, cancellation, or timeout; stale reservations from dead PIDs or expired TTLs are automatically reclaimed on crash recovery.
-   - `VistaMultimodalDataset.__getitem__()` enters `acquire_lease()` via `ExitStack` for RGB, Silver `.npz`, and optional GT files across the **entire file read and decode lifecycle** (`np.fromfile`, `cv2.imdecode`, `validate_silver_npz_contract`), preventing concurrent LRU eviction or `cleanup_verified_category_cache()` from deleting in-use files.
-   - Raises `DiskBudgetExceededError` fail-closed when required space exceeds available capacity.
+   - Enforces `MAX_ARCHIVE_MEMBERS = 50,000`, `MAX_MEMBER_BYTES = 512 MiB` (checked against actual streamed bytes), and `MAX_TOTAL_EXTRACT_BYTES = 8 GiB`.
+4. **Atomic local disk budget reservations & full read-lifecycle worker leases (`budget.py`, `recovery.py`, `dataset.py`):**
+   - `LocalCacheBudgetManager` enforces `max_local_cache_gb` (default `6.0 GB`) and `min_free_disk_gb` headroom (default `2.0 GB`).
+   - `reserve_space()` atomically reserves capacity for downloads and Bronze archive member extractions (accounting for `3.5×` expansion headroom when `include_xyz=True`), evicting eligible `verified_remote=True` non-leased LRU entries if needed, and failing closed with `DiskBudgetExceededError` when capacity cannot be satisfied.
+   - `VistaMultimodalDataset.__getitem__()` enters `acquire_lease()` via `ExitStack` for RGB, Silver `.npz`, optional XYZ `.tiff`, and optional GT files across the full read/decode lifecycle.
 5. **Fail-closed cache cleanup (`cache.py`):**
-   - Verifies remote Bronze archive (size + MD5/SHA-256), ALL expected Silver split `.tar` shards (split completeness + size + MD5 or SHA-256 read-back), and a committed Gold snapshot explicitly covering `category` (local contract verification + remote `manifest.json` checksum + remote Parquet table sizes), AND confirms no active worker lease exists before deleting local files.
+   - Verifies remote Bronze archive (size + MD5/SHA-256), ALL expected Silver split `.tar` shards, a committed Gold snapshot covering `category`, and zero active worker leases before deleting local cache files.
 
 ---
 
-## 3. Pipeline & Metadata State Recovery
+## 3. Gold Snapshot Commit Recovery & Reconciliation Runbook (`gold_publisher.py`)
 
-- **PostgreSQL state transitions (`repository.py`):** `InvalidStateTransitionError` blocks illegal terminal transitions (`SUCCEEDED -> FAILED`, `FAILED -> COMMITTED` without re-staging). `record_gold_export` is idempotent on `(snapshot_id, table_name)` and raises `SnapshotImmutabilityError` on checksum drift.
-- **Prefect Model A stage recovery (`flows.py`):**
-  - Each stage logs `attempt_number`, `is_retry`, `duration_seconds`, `items_processed`, `items_failed`, `bytes_transferred`, `cache_bytes_used`, `failure_category`, `snapshot_id`, and `data_quality_summary`.
-  - Re-running `vista run-category <cat>` after any stage failure skips already-verified Bronze downloads, skips checkpointed Silver `.npz` bundles, and reuses already-committed Gold snapshots idempotently.
-  - `mlflow_log_task` runs separately after `publish_gold_task` commits so an MLflow outage never leaves `publish_gold` ambiguous; a failed `analytics_task` marks `pipeline_runs.status = FAILED` while preserving the committed Gold snapshot.
-  - **MLflow single-writer guard (`mlflow_hook.py`):** Incompatible `(VISTA_MLFLOW_MODE, VISTA_MLFLOW_TRACKING_URI)` combinations are rejected at config load time (`ValueError`). In `local` mode targeting the shared `./mlruns/mlflow.db`, active HTTP server detection (`http://127.0.0.1:${VISTA_MLFLOW_PORT}/health`) blocks direct SQLite writes (`SQLITE_CONCURRENT_WRITER_BLOCKED` / `MLflowConcurrentWriterError`), and concurrent local writers are serialized via an advisory file lock.
+> **Distributed-Transaction Reality:** PostgreSQL, the local filesystem, and Google Drive/S3 do **not** form an atomic distributed transaction. VISTA guarantees safety by uploading remote `manifest.json` **last** (only after every remote Parquet file and `schemas.json` passes checksum verification) and providing idempotent, fail-closed reconciliation across all crash boundaries.
+
+### State Machine & Invariants
+
+```text
+STAGED  ──►  REMOTE_ARTIFACTS_VERIFIED  ──►  REMOTE_COMMITTED  ──►  COMMITTED
+  │                    │                            │
+  └────────────────────┴──► FAILED (uncommitted)    └──► Reconcilable to COMMITTED from durable remote manifest
+```
+
+- **I1–I2 (Safe Publication & Idempotent Retry):** Remote `manifest.json` is uploaded with `overwrite=False` only after `_verify_remote_staged_artifacts()` verifies every remote data file. Interrupted pre-manifest runs clean up safely and retry cleanly without overwriting committed snapshots.
+- **I3 (Post-Manifest Crash Reconciliation):** If execution crashes after remote `manifest.json` upload (e.g., before local promotion or PostgreSQL commit), `reconcile_gold_snapshot()` (and automatic detection inside `publish_gold_datasets()`) downloads/verifies the remote manifest and every referenced artifact, reconstructs the local committed directory if lost (**I5**), and transactionally commits PostgreSQL `gold_snapshots` + `gold_exports` without duplicate rows (**I8**).
+- **I4 (Remote Integrity Discrepancy Detection):** If PostgreSQL reports `COMMITTED`/`REMOTE_COMMITTED` while the remote manifest or any referenced artifact is missing or corrupted, reconciliation fails closed with `SnapshotIntegrityError`.
+- **I6–I9 (Immutability, Latest Pointer Repair, Fail-Closed Conflicts):** Committed snapshots are never modified; `LATEST_SNAPSHOT.json` updates are protected by a single-writer interprocess lock and can be repaired independently via `repair_latest_snapshot_pointer()`; digest or manifest conflicts raise `SnapshotImmutabilityError`.
+- **Concurrency Policy:** Per-snapshot publication & reconciliation acquire both a local interprocess lock (`.locks/snap_<id>.lock`) and a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`).
+
+### Operator Commands
+```powershell
+# Reconcile all snapshots across PostgreSQL, local disk, and remote storage + repair LATEST_SNAPSHOT.json
+.\.venv\Scripts\python.exe -m vista reconcile-snapshots --repair-latest
+
+# Reconcile one specific snapshot_id
+.\.venv\Scripts\python.exe -m vista reconcile-snapshots --snapshot-id <snapshot_id> --repair-latest
+
+# Independently verify a local committed Gold snapshot
+.\.venv\Scripts\python.exe -m vista verify-snapshot
+```
+
+---
+
+## 4. Operational PostgreSQL Disaster Recovery Runbook (`src/vista/metadata/backup.py`)
+
+### What Must Be Backed Up vs Reconstructed
+
+| State Category | Source of Truth / Recovery Path | Reconstructible Without PG Backup? |
+|---|---|---|
+| Operational metadata (`categories`, `samples`, `bronze_archives`, `validation_results`, `silver_artifacts`, `quality_metrics`, `normalization_artifacts`, `ml_normalized_features`, `artifact_lineage`, `gold_snapshots`, `gold_exports`, `schema_migrations`, `pipeline_runs`, `stage_runs`, `file_manifests`, `dataset_versions`) | Verified `pg_dump --format=custom` backup (`pg_backup_v1` manifest + `vista_metadata.dump`) | **No** (full run history, multi-version intermediate records, and migration history require PG backup) |
+| Local Gold snapshots (`data/gold/mvtec_3d_ad/snapshots/<id>/`) & `LATEST_SNAPSHOT.json` | Durable remote `gdrive:VISTA MVTEC3D/gold/...` via `vista reconcile-snapshots --repair-latest` | **Yes** |
+| Local Bronze RGB/XYZ/GT & Silver `.npz` caches | Durable remote Bronze `.tar.xz` & Silver `.tar` shards via `VistaMultimodalDataset` / `ArtifactRecoveryManager` | **Yes** |
+| Local DuckDB analytical warehouse (`data/warehouse/...`) | Rebuilt via `vista analytics [--snapshot-id <id>]` | **Yes** |
+| Local MLflow store (`./mlruns/mlflow.db`) | Outside PostgreSQL backup; back up `./mlruns/` separately if retaining local experiment history | **No** |
+| `rclone` OAuth credentials (`~/.config/rclone/rclone.conf`) & `.env` / `configs/storage.env` | Managed strictly outside VISTA backups and outside Git | Operator-managed secrets |
+
+### Security & Encryption Guidance
+
+- `backup_manifest.json` contains **zero passwords, tokens, or DSNs** (`_assert_no_secrets_in_text()` fails closed with `BackupSecurityError` if any credential pattern appears). `PGPASSWORD` is passed strictly via subprocess environment.
+- **Transport vs At-Rest Encryption:** HTTPS upload to Google Drive or S3 protects bytes **in transit only** and is **NOT** confidential client-side at-rest encryption. Restrict local backup directories to owner-only permissions (`0700`/`0600`), and encrypt dumps client-side with `age` or `gpg` before uploading to shared or third-party cloud storage whenever operational metadata is sensitive.
+- `prune_local_backups(output_root, keep_last=5)` prunes only older verified `pg_backup_v1` directories inside the local backup root and never modifies remote backups or committed Gold snapshots.
+
+### Step-by-Step Backup & Full Host Recovery Procedure
+
+```powershell
+# 1. Create & verify a transactionally consistent backup (optionally upload to remote manifests/backups/postgres/)
+.\.venv\Scripts\python.exe -m vista backup-db --keep-last 5 --upload
+
+# 2. Independently verify an existing backup (checks manifest hygiene, SHA-256/MD5, and `pg_restore --list` TOC)
+.\.venv\Scripts\python.exe -m vista verify-backup data\backups\postgres\<backup_id>
+
+# 3. Full disaster recovery onto a fresh host & empty PostgreSQL database:
+#    (a) Configure .env and configs/storage.env pointing to the fresh PostgreSQL DB and durable remote storage.
+#    (b) Verify & restore PostgreSQL metadata, verify schema migrations + exact table row counts,
+#        and reconstruct all committed Gold snapshots + LATEST_SNAPSHOT.json from remote storage:
+.\.venv\Scripts\python.exe -m vista restore-db data\backups\postgres\<backup_id> --reconcile-snapshots
+
+#    (c) Rebuild DuckDB analytical warehouse from the reconciled snapshot:
+.\.venv\Scripts\python.exe -m vista analytics
+
+#    (d) Any VistaMultimodalDataset instance now deterministically recovers RGB, Silver depth/normals,
+#        optional XYZ, and test GT masks directly from durable remote storage with SHA-256 verification.
+```
+
+---
+
+## 5. Schema Migration Safety & Forward-Recovery (`src/vista/metadata/database.py`)
+
+1. **Before migrating a populated PostgreSQL database:** Create and verify a backup via `vista backup-db` (never run destructive migrations without a verified backup).
+2. **Pre-migration check:** `check_pre_migration(engine)` inspects current tables, columns, existing constraints, and `schema_migrations` entries non-destructively.
+3. **Idempotent additive execution:** `init_db(engine)` creates missing tables, adds new columns additively, backfills legacy v1 defaults (`val_v1`, `DEFAULT_VALIDATION_CONFIG_HASH`, `qual_v1`, `DEFAULT_QUALITY_CONFIG_HASH`, `fg_otsu_plane_v1`), upgrades unique constraints idempotently on PostgreSQL, and records applied versions in `schema_migrations`.
+4. **Post-migration verification:** `verify_schema_migrations(engine)` confirms all expected tables, columns, PostgreSQL unique constraints, and `SCHEMA_VERSION` registration before returning.
+5. **Rollback / Forward-recovery:** Because migrations are additive, rollback restores the pre-migration verified `pg_dump` backup (`vista restore-db <backup_dir> --clean`); forward-recovery re-runs idempotent `vista init-db`.
+
+---
+
+## 6. Pipeline & MLflow State Recovery
+
+- **PostgreSQL state transitions (`repository.py`):** `InvalidStateTransitionError` blocks illegal terminal transitions (`SUCCEEDED -> FAILED`, `FAILED -> COMMITTED` without re-staging or verified remote reconciliation).
+- **Prefect Model A stage recovery (`flows.py`):** Re-running `vista run-category <cat>` after any stage failure skips verified Bronze downloads, skips checkpointed Silver `.npz` bundles, and reuses or reconciles committed Gold snapshots idempotently.
+- **MLflow single-writer guard (`mlflow_hook.py`):** Incompatible `(VISTA_MLFLOW_MODE, VISTA_MLFLOW_TRACKING_URI)` pairs are rejected at config load time; active HTTP server detection (`http://127.0.0.1:${VISTA_MLFLOW_PORT}/health`) blocks direct SQLite writes (`SQLITE_CONCURRENT_WRITER_BLOCKED`), and concurrent local writers are serialized via an advisory file lock.

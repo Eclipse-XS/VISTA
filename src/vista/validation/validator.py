@@ -170,7 +170,9 @@ def validate_category(
             repo.upsert_validation_result(
                 sample_pk=rep.sample_pk,
                 run_id=run_id,
-                validation_version=VALIDATION_VERSION,
+                validation_version=cfg.validation.rules_version,
+                validation_config_hash=cfg.validation.config_hash,
+                validation_config_json=json.dumps(cfg.validation.canonical_dict(), sort_keys=True),
                 status=rep.status,
                 rgb_present=rep.rgb_present,
                 xyz_present=rep.xyz_present,
@@ -224,7 +226,9 @@ def validate_category(
     q_payload = {
         "category": category,
         "dataset_version": cfg.dataset_version,
-        "validation_version": VALIDATION_VERSION,
+        "validation_version": cfg.validation.rules_version,
+        "validation_config_hash": cfg.validation.config_hash,
+        "validation_config": cfg.validation.canonical_dict(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "summary": counts,
         "quarantined_samples": quarantined_records,

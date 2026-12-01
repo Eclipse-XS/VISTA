@@ -18,7 +18,7 @@ from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.repository import MetadataRepository
 from vista.storage.base import StorageBackend, md5_file, sha256_file
 from vista.storage.budget import LocalCacheBudgetManager
-from vista.storage.paths import bronze_archive_path, bronze_manifest_path
+from vista.storage.paths import bronze_archive_path, bronze_manifest_path, bronze_raw_sample_path
 
 log = get_logger(__name__)
 
@@ -158,9 +158,17 @@ def ingest_category_to_bronze(
     - PostgreSQL records are upserted on natural keys, preventing duplicates.
     """
     spec = get_category_spec(cfg, category)
-    cache_archive_dir = cfg.storage.local_cache_dir / "mvtec_3d_ad" / "archives"
+    cache_archive_dir = (
+        cfg.storage.local_cache_dir / "mvtec_3d_ad" / "archives"
+        if cfg.dataset_version == "1.0.0"
+        else cfg.storage.local_cache_dir / "mvtec_3d_ad" / cfg.dataset_version / "archives"
+    )
     cache_archive_dir.mkdir(parents=True, exist_ok=True)
-    extracted_base = cfg.local_bronze_dir / "mvtec_3d_ad" / category
+    extracted_base = (
+        cfg.local_bronze_dir / "mvtec_3d_ad" / category
+        if cfg.dataset_version == "1.0.0"
+        else cfg.local_bronze_dir / "mvtec_3d_ad" / cfg.dataset_version / category
+    )
 
     budget_mgr = LocalCacheBudgetManager(
         state_dir=cfg.storage.local_cache_dir,
@@ -218,7 +226,9 @@ def ingest_category_to_bronze(
             archive_md5 = dl.md5
 
         # Upload immutable Bronze source archive to remote storage (Google Drive / S3)
-        remote_archive_rel = bronze_archive_path(category, spec.archive_filename)
+        remote_archive_rel = bronze_archive_path(
+            category, spec.archive_filename, dataset_version=cfg.dataset_version
+        )
         archive_uploaded_now = False
         if upload_archive_to_remote:
             _, archive_uploaded_now = storage.upload_file(
@@ -348,7 +358,9 @@ def ingest_category_to_bronze(
                 ("gt", gt_rel, gt_sha, gt_sz),
             ):
                 if rel and sha and sz is not None:
-                    bronze_rel = f"bronze/mvtec_3d_ad/{category}/raw/{rel}"
+                    bronze_rel = bronze_raw_sample_path(
+                        category, rel, dataset_version=cfg.dataset_version
+                    )
                     repo.upsert_file_manifest(
                         sample_pk=sample_row.sample_pk,
                         category_name=category,
@@ -394,7 +406,9 @@ def ingest_category_to_bronze(
     }
     manifest_bytes = json.dumps(manifest_payload, indent=2, sort_keys=True).encode("utf-8")
     manifest_hash = archive_sha256[:12]
-    remote_manifest_rel = bronze_manifest_path(category, f"manifest_{manifest_hash}.json")
+    remote_manifest_rel = bronze_manifest_path(
+        category, f"manifest_{manifest_hash}.json", dataset_version=cfg.dataset_version
+    )
     storage.write_bytes(
         manifest_bytes,
         remote_manifest_rel,

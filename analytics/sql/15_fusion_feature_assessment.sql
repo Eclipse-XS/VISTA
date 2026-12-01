@@ -36,4 +36,4 @@ FROM test_shifts t
 LEFT JOIN val_shifts v
     ON t.category_name = v.category_name
    AND t.feature_name = v.feature_name
-ORDER BY t.category_name, ABS(t.test_shift_sd) DESC;
+ORDER BY t.category_name, ABS(t.test_shift_sd) DESC NULLS LAST, t.feature_name ASC;

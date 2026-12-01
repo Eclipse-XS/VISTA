@@ -36,7 +36,7 @@ from vista.config import (
     VistaConfig,
 )
 from vista.contracts import VistaMultimodalDataset, verify_snapshot_directory
-from vista.contracts.schemas import GOLD_SCHEMAS_V1, LEGACY_CONTRACT_VERSION
+from vista.contracts.schemas import CONTRACT_VERSION, GOLD_SCHEMAS_V1, LEGACY_CONTRACT_VERSION
 from vista.ingestion.ingestor import ingest_category_to_bronze
 from vista.metadata.database import DatabaseSessionManager, create_db_engine, init_db
 from vista.metadata.models import GoldSnapshot, PipelineRun, Sample, SilverArtifact, StageRun
@@ -304,7 +304,7 @@ def test_prefect_failure_injection_resume_reconciliation_and_mlflow_modes(tmp_pa
     assert ref["snapshot_id"] == snap_id
     assert ref["manifest_sha256"] == res["publish_gold"]["manifest_sha256"]
     assert ref["preprocessing_config_hash"] == cfg.preprocessing.config_hash
-    assert ref["contract_version"] == "contracts_v2"
+    assert ref["contract_version"] == CONTRACT_VERSION
     assert "cookie" in ref["train_manifest_hashes"]
 
     # 3. Inject failure in `analytics` AFTER `publish_gold` commits:

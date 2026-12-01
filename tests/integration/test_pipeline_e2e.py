@@ -234,14 +234,8 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         sa_row = sess.execute(select(SilverArtifact)).scalars().first()
         assert sa_row is not None
         orig_sha = sa_row.depth_sha256
-        rel_after_cat = sa_row.depth_relpath.split("/cable_gland/", 1)[1]
-    target_npz = (
-        cfg.local_silver_dir
-        / "mvtec_3d_ad"
-        / f"{cfg.preprocessing.version}_{cfg.preprocessing.config_hash}"
-        / "cable_gland"
-        / rel_after_cat
-    )
+        depth_rel = sa_row.depth_relpath
+    target_npz = cfg.local_silver_dir / depth_rel.removeprefix("silver/")
     target_npz.unlink()
     tr3 = transform_category_to_silver(
         cfg=cfg,

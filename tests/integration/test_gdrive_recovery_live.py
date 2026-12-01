@@ -15,7 +15,11 @@ import pytest
 
 from vista.analytics.gold_publisher import resolve_latest_snapshot_dir
 from vista.config import VistaConfig
-from vista.contracts import VistaMultimodalDataset
+from vista.contracts import (
+    XYZ_CONTRACT_VERSION,
+    VistaMultimodalDataset,
+    validate_silver_geometry_consistency,
+)
 from vista.storage import build_storage_backend, sha256_file
 
 
@@ -78,7 +82,7 @@ def test_live_gdrive_recover_cable_gland_validation_and_test(tmp_path: Path) -> 
         include_benchmark_labels=True,
         storage_backend=storage,
         hydrate_mode="on_demand",
-        keep_downloaded_archives=False,
+        keep_downloaded_archives=True,
     )
     anom_idx = next(i for i, r in enumerate(ds_test._records) if r["is_anomalous_benchmark"])
     test_sample = ds_test[anom_idx]
@@ -101,5 +105,41 @@ def test_live_gdrive_recover_cable_gland_validation_and_test(tmp_path: Path) -> 
         sha256_file(rec_silver / test_rec["silver_relpath"].removeprefix("silver/"))
         == test_rec["silver_sha256"]
     )
-    # Confirm bulky raw xyz/*.tiff files were NOT unnecessarily extracted during ML recovery
+    # Confirm bulky raw xyz/*.tiff files were NOT unnecessarily extracted during default ML recovery
     assert list(rec_bronze.rglob("*.tiff")) == []
+
+    # Verify optional organized XYZ access (include_xyz=True) reusing the already-cached archive (0 extra Drive downloads)
+    ds_val_xyz = VistaMultimodalDataset(
+        snapshot_dir=snap_dir,
+        local_bronze_root=rec_bronze,
+        local_silver_root=rec_silver,
+        local_cache_dir=rec_cache,
+        partition="validation",
+        category="cable_gland",
+        include_xyz=True,
+        storage_backend=storage,
+        hydrate_mode="on_demand",
+        keep_downloaded_archives=False,
+    )
+    xyz_sample = ds_val_xyz[0]
+    assert xyz_sample.xyz is not None
+    assert xyz_sample.xyz_metadata is not None
+    assert xyz_sample.xyz.dtype == np.float32
+    assert xyz_sample.xyz.shape == (*xyz_sample.rgb.shape[:2], 3)
+    assert xyz_sample.xyz_metadata.contract_version == XYZ_CONTRACT_VERSION
+    assert xyz_sample.xyz_metadata.units == "meters"
+    assert xyz_sample.xyz_metadata.physical_calibration_verified is False
+    assert xyz_sample.defect_type is None and xyz_sample.gt_mask is None
+    valid = xyz_sample.valid_mask.astype(bool)
+    assert np.allclose(xyz_sample.xyz[:, :, 2][valid], xyz_sample.depth[valid], atol=1e-5)
+    norm_stats = validate_silver_geometry_consistency(
+        depth=xyz_sample.depth, valid_mask=xyz_sample.valid_mask, normals=xyz_sample.normals
+    )
+    assert norm_stats["has_normals"] is True and int(norm_stats["finite_normal_count"]) > 0
+    print(
+        f"LIVE_XYZ_VERIFIED sample_key={xyz_sample.sample_key} rgb={xyz_sample.rgb.shape} "
+        f"xyz={xyz_sample.xyz.shape}/{xyz_sample.xyz.dtype} "
+        f"xyz_sha256={xyz_sample.xyz_metadata.source_xyz_sha256} "
+        f"valid_pts={xyz_sample.xyz_metadata.valid_point_count} "
+        f"invalid_pts={xyz_sample.xyz_metadata.invalid_point_count}"
+    )

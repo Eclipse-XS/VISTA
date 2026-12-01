@@ -18,7 +18,6 @@ from vista.metadata.repository import MetadataRepository
 from vista.quality.metrics import SampleQualityStats, compute_sample_quality, robust_mad_zscores
 from vista.quality.normalization import (
     ML_NORMALIZED_FEATURE_MAP,
-    NORM_VERSION,
     fit_train_only_normalizer,
     transform_sample_with_frozen_normalizer,
 )
@@ -68,14 +67,21 @@ def extract_category_quality(
     with db.session() as sess:
         repo = MetadataRepository(sess)
         samples = repo.list_samples_for_category(category, cfg.dataset_version)
-        val_rows = {
-            r.sample_pk: r
-            for r in sess.execute(
-                select(ValidationResult).where(
-                    ValidationResult.sample_pk.in_([s.sample_pk for s in samples])
-                )
-            ).scalars()
-        }
+        sample_pks = [s.sample_pk for s in samples]
+        val_rows = (
+            {
+                r.sample_pk: r
+                for r in sess.execute(
+                    select(ValidationResult).where(
+                        ValidationResult.sample_pk.in_(sample_pks),
+                        ValidationResult.validation_version == cfg.validation.rules_version,
+                        ValidationResult.validation_config_hash == cfg.validation.config_hash,
+                    )
+                ).scalars()
+            }
+            if sample_pks
+            else {}
+        )
 
     scored: list[tuple[Sample, SampleQualityStats]] = []
     skipped = 0
@@ -142,6 +148,9 @@ def extract_category_quality(
                     run_id=run_id,
                     preprocessing_version=cfg.preprocessing.version,
                     config_hash=cfg.preprocessing.config_hash,
+                    quality_extractor_version=cfg.quality.extractor_version,
+                    quality_config_hash=cfg.quality.config_hash,
+                    quality_config_json=json.dumps(cfg.quality.canonical_dict(), sort_keys=True),
                     **asdict(st),
                     z_mean_robust_z=zm,
                     missing_ratio_robust_z=mr,
@@ -186,7 +195,10 @@ def extract_category_quality(
             config_hash=cfg.preprocessing.config_hash,
             train_samples=eligible_train_records,
             eligible_statuses=ELIGIBLE_TRAIN_STATUSES,
-            norm_version=NORM_VERSION,
+            norm_version=cfg.quality.norm_version,
+            quality_extractor_version=cfg.quality.extractor_version,
+            quality_config_hash=cfg.quality.config_hash,
+            fg_method_version=cfg.quality.fg_method_version,
         )
         norm_artifact_key = bundle.artifact_key
         train_manifest_hash = bundle.train_manifest_hash
@@ -200,6 +212,9 @@ def extract_category_quality(
                 category_name=bundle.category_name,
                 preprocessing_version=bundle.preprocessing_version,
                 config_hash=bundle.config_hash,
+                quality_extractor_version=bundle.quality_extractor_version,
+                quality_config_hash=bundle.quality_config_hash,
+                fg_method_version=bundle.fg_method_version,
                 norm_version=bundle.norm_version,
                 train_manifest_hash=bundle.train_manifest_hash,
                 train_sample_count=bundle.train_sample_count,
@@ -225,6 +240,9 @@ def extract_category_quality(
                     split=sample_obj.split,
                     preprocessing_version=cfg.preprocessing.version,
                     config_hash=cfg.preprocessing.config_hash,
+                    quality_extractor_version=bundle.quality_extractor_version,
+                    quality_config_hash=bundle.quality_config_hash,
+                    fg_method_version=bundle.fg_method_version,
                     norm_version=bundle.norm_version,
                     train_manifest_hash=bundle.train_manifest_hash,
                     run_id=run_id,

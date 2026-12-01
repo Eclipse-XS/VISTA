@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from vista.config import DEFAULT_QUALITY_CONFIG_HASH, DEFAULT_VALIDATION_CONFIG_HASH
 from vista.metadata.models import (
     ArtifactLineage,
     BronzeArchive,
@@ -35,6 +36,10 @@ def _utcnow() -> datetime:
 
 class SnapshotImmutabilityError(RuntimeError):
     """Raised when attempting to mutate or overwrite a previously committed Gold snapshot."""
+
+
+class SnapshotIntegrityError(SnapshotImmutabilityError):
+    """Raised when remote/local/PostgreSQL Gold snapshot state or checksums are inconsistent."""
 
 
 class InvalidStateTransitionError(ValueError):
@@ -301,10 +306,14 @@ class MetadataRepository:
         return row
 
     def upsert_validation_result(self, **kwargs: Any) -> ValidationResult:
+        val_ver = kwargs.get("validation_version", "val_v1")
+        val_cfg_hash = kwargs.get("validation_config_hash") or DEFAULT_VALIDATION_CONFIG_HASH
+        kwargs = {**kwargs, "validation_version": val_ver, "validation_config_hash": val_cfg_hash}
         row = self.session.execute(
             select(ValidationResult).where(
                 ValidationResult.sample_pk == kwargs["sample_pk"],
-                ValidationResult.validation_version == kwargs.get("validation_version", "val_v1"),
+                ValidationResult.validation_version == val_ver,
+                ValidationResult.validation_config_hash == val_cfg_hash,
             )
         ).scalar_one_or_none()
         if row is None:
@@ -313,17 +322,29 @@ class MetadataRepository:
             self.session.flush()
         else:
             for k, v in kwargs.items():
-                if k not in ("sample_pk", "validation_version"):
+                if k not in ("sample_pk", "validation_version", "validation_config_hash"):
                     setattr(row, k, v)
             row.validated_at = _utcnow()
         return row
 
     def upsert_quality_metric(self, **kwargs: Any) -> QualityMetric:
+        qual_ver = kwargs.get("quality_extractor_version") or "qual_v1"
+        qual_cfg_hash = kwargs.get("quality_config_hash") or DEFAULT_QUALITY_CONFIG_HASH
+        fg_ver = kwargs.get("fg_method_version") or "fg_otsu_plane_v1"
+        kwargs = {
+            **kwargs,
+            "quality_extractor_version": qual_ver,
+            "quality_config_hash": qual_cfg_hash,
+            "fg_method_version": fg_ver,
+        }
         row = self.session.execute(
             select(QualityMetric).where(
                 QualityMetric.sample_pk == kwargs["sample_pk"],
                 QualityMetric.preprocessing_version == kwargs["preprocessing_version"],
                 QualityMetric.config_hash == kwargs["config_hash"],
+                QualityMetric.quality_extractor_version == qual_ver,
+                QualityMetric.quality_config_hash == qual_cfg_hash,
+                QualityMetric.fg_method_version == fg_ver,
             )
         ).scalar_one_or_none()
         if row is None:
@@ -332,7 +353,14 @@ class MetadataRepository:
             self.session.flush()
         else:
             for k, v in kwargs.items():
-                if k not in ("sample_pk", "preprocessing_version", "config_hash"):
+                if k not in (
+                    "sample_pk",
+                    "preprocessing_version",
+                    "config_hash",
+                    "quality_extractor_version",
+                    "quality_config_hash",
+                    "fg_method_version",
+                ):
                     setattr(row, k, v)
             row.computed_at = _utcnow()
         return row
@@ -409,6 +437,13 @@ class MetadataRepository:
     def get_snapshot(self, snapshot_id: str) -> GoldSnapshot | None:
         return self.session.get(GoldSnapshot, snapshot_id)
 
+    def list_snapshots(self, dataset_version: str | None = None) -> list[GoldSnapshot]:
+        stmt = select(GoldSnapshot)
+        if dataset_version is not None:
+            stmt = stmt.where(GoldSnapshot.dataset_version == dataset_version)
+        stmt = stmt.order_by(GoldSnapshot.created_at.asc(), GoldSnapshot.snapshot_id.asc())
+        return list(self.session.execute(stmt).scalars())
+
     def get_latest_committed_snapshot(self, dataset_version: str | None = None) -> GoldSnapshot | None:
         stmt = select(GoldSnapshot).where(GoldSnapshot.status == "COMMITTED")
         if dataset_version is not None:
@@ -420,10 +455,10 @@ class MetadataRepository:
         snapshot_id = kwargs["snapshot_id"]
         existing = self.session.get(GoldSnapshot, snapshot_id)
         if existing is not None:
-            if existing.status == "COMMITTED":
+            if existing.status in ("COMMITTED", "REMOTE_COMMITTED"):
                 if existing.data_content_digest != kwargs["data_content_digest"]:
                     raise SnapshotImmutabilityError(
-                        f"Refusing to overwrite committed snapshot {snapshot_id!r} with differing digest"
+                        f"Refusing to overwrite {existing.status} snapshot {snapshot_id!r} with differing digest"
                     )
                 return existing
             # Recover previously failed/staged incomplete snapshot attempt cleanly
@@ -437,6 +472,45 @@ class MetadataRepository:
         self.session.add(row)
         self.session.flush()
         return row
+
+    def mark_snapshot_remote_verified(self, snapshot_id: str) -> GoldSnapshot:
+        snap = self.session.get(GoldSnapshot, snapshot_id)
+        if snap is None:
+            raise KeyError(f"Unknown snapshot_id: {snapshot_id}")
+        if snap.status in ("REMOTE_ARTIFACTS_VERIFIED", "REMOTE_COMMITTED", "COMMITTED"):
+            return snap
+        if snap.status != "STAGED":
+            raise InvalidStateTransitionError(
+                f"Illegal GoldSnapshot transition for {snapshot_id!r}: {snap.status} -> REMOTE_ARTIFACTS_VERIFIED"
+            )
+        snap.status = "REMOTE_ARTIFACTS_VERIFIED"
+        self.session.flush()
+        return snap
+
+    def mark_snapshot_remote_committed(
+        self, snapshot_id: str, *, manifest_sha256: str
+    ) -> GoldSnapshot:
+        snap = self.session.get(GoldSnapshot, snapshot_id)
+        if snap is None:
+            raise KeyError(f"Unknown snapshot_id: {snapshot_id}")
+        if snap.status in ("REMOTE_COMMITTED", "COMMITTED"):
+            if snap.manifest_sha256 and snap.manifest_sha256 != manifest_sha256:
+                raise SnapshotImmutabilityError(
+                    f"Snapshot {snapshot_id!r} remote manifest checksum conflict: "
+                    f"existing={snap.manifest_sha256}, new={manifest_sha256}"
+                )
+            if not snap.manifest_sha256:
+                snap.manifest_sha256 = manifest_sha256
+                self.session.flush()
+            return snap
+        if snap.status not in ("STAGED", "REMOTE_ARTIFACTS_VERIFIED"):
+            raise InvalidStateTransitionError(
+                f"Illegal GoldSnapshot transition for {snapshot_id!r}: {snap.status} -> REMOTE_COMMITTED"
+            )
+        snap.status = "REMOTE_COMMITTED"
+        snap.manifest_sha256 = manifest_sha256
+        self.session.flush()
+        return snap
 
     def commit_snapshot(
         self,
@@ -455,10 +529,15 @@ class MetadataRepository:
                     f"Committed snapshot {snapshot_id!r} manifest checksum cannot be altered"
                 )
             return snap
-        if snap.status != "STAGED":
+        if snap.status not in ("STAGED", "REMOTE_ARTIFACTS_VERIFIED", "REMOTE_COMMITTED"):
             raise InvalidStateTransitionError(
                 f"Illegal GoldSnapshot transition for {snapshot_id!r}: {snap.status} -> COMMITTED "
-                "(must be STAGED before COMMITTED)"
+                "(must be STAGED, REMOTE_ARTIFACTS_VERIFIED, or REMOTE_COMMITTED before COMMITTED)"
+            )
+        if snap.manifest_sha256 and snap.manifest_sha256 != manifest_sha256:
+            raise SnapshotImmutabilityError(
+                f"Snapshot {snapshot_id!r} manifest checksum conflict during commit: "
+                f"recorded={snap.manifest_sha256}, new={manifest_sha256}"
             )
         snap.status = "COMMITTED"
         snap.manifest_sha256 = manifest_sha256
@@ -468,15 +547,152 @@ class MetadataRepository:
         self.session.flush()
         return snap
 
+    def reconcile_commit_snapshot(
+        self,
+        *,
+        snapshot_id: str,
+        dataset_version: str,
+        preprocessing_version: str,
+        config_hash: str,
+        data_content_digest: str,
+        categories_json: str,
+        sample_count: int,
+        train_manifest_hashes_json: str,
+        source_archives_json: str,
+        code_provenance: str,
+        local_snapshot_dir: str,
+        remote_prefix_uri: str,
+        manifest_remote_uri: str,
+        manifest_sha256: str,
+        telemetry_cutoff_utc: datetime | None,
+        run_id: str | None = None,
+        contract_version: str | None = None,
+        source_dataset_fingerprint: str | None = None,
+        validation_rules_version: str | None = None,
+        validation_config_hash: str | None = None,
+        quality_extractor_version: str | None = None,
+        quality_config_hash: str | None = None,
+        fg_method_version: str | None = None,
+        normalization_version: str | None = None,
+        dependency_env_fingerprint: str | None = None,
+        provenance_json: str | None = None,
+    ) -> GoldSnapshot:
+        """Transactionally reconcile a verified remote COMMITTED snapshot into PostgreSQL.
+
+        May only be invoked AFTER remote manifest.json and every referenced artifact
+        have passed independent cryptographic and contract verification. Fails closed
+        on any digest or manifest checksum conflict (I9).
+        """
+        snap = self.session.get(GoldSnapshot, snapshot_id)
+        effective_run_id = run_id
+        if effective_run_id is not None and self.session.get(PipelineRun, effective_run_id) is None:
+            effective_run_id = None
+
+        if snap is not None:
+            if snap.data_content_digest != data_content_digest:
+                raise SnapshotImmutabilityError(
+                    f"Reconciliation digest conflict for {snapshot_id!r}: "
+                    f"db={snap.data_content_digest}, remote={data_content_digest}"
+                )
+            if snap.status == "COMMITTED":
+                if snap.manifest_sha256 and snap.manifest_sha256 != manifest_sha256:
+                    raise SnapshotIntegrityError(
+                        f"Reconciliation manifest SHA-256 conflict for COMMITTED {snapshot_id!r}: "
+                        f"db={snap.manifest_sha256}, remote={manifest_sha256}"
+                    )
+                if not snap.manifest_sha256:
+                    snap.manifest_sha256 = manifest_sha256
+                snap.local_snapshot_dir = local_snapshot_dir
+                self.session.flush()
+                return snap
+            if snap.manifest_sha256 and snap.manifest_sha256 != manifest_sha256:
+                raise SnapshotImmutabilityError(
+                    f"Reconciliation manifest SHA-256 conflict for {snapshot_id!r}: "
+                    f"db={snap.manifest_sha256}, remote={manifest_sha256}"
+                )
+            snap.status = "COMMITTED"
+            snap.manifest_sha256 = manifest_sha256
+            snap.local_snapshot_dir = local_snapshot_dir
+            snap.remote_prefix_uri = remote_prefix_uri
+            snap.manifest_remote_uri = manifest_remote_uri
+            snap.categories_json = categories_json
+            snap.sample_count = sample_count
+            snap.train_manifest_hashes_json = train_manifest_hashes_json
+            snap.source_archives_json = source_archives_json
+            snap.code_provenance = code_provenance
+            if contract_version is not None:
+                snap.contract_version = contract_version
+            if source_dataset_fingerprint is not None:
+                snap.source_dataset_fingerprint = source_dataset_fingerprint
+            if validation_rules_version is not None:
+                snap.validation_rules_version = validation_rules_version
+            if validation_config_hash is not None:
+                snap.validation_config_hash = validation_config_hash
+            if quality_extractor_version is not None:
+                snap.quality_extractor_version = quality_extractor_version
+            if quality_config_hash is not None:
+                snap.quality_config_hash = quality_config_hash
+            if fg_method_version is not None:
+                snap.fg_method_version = fg_method_version
+            if normalization_version is not None:
+                snap.normalization_version = normalization_version
+            if dependency_env_fingerprint is not None:
+                snap.dependency_env_fingerprint = dependency_env_fingerprint
+            if provenance_json is not None:
+                snap.provenance_json = provenance_json
+            if telemetry_cutoff_utc is not None:
+                snap.telemetry_cutoff_utc = telemetry_cutoff_utc
+            if snap.committed_at is None:
+                snap.committed_at = _utcnow()
+            self.session.flush()
+            return snap
+
+        snap = GoldSnapshot(
+            snapshot_id=snapshot_id,
+            dataset_version=dataset_version,
+            preprocessing_version=preprocessing_version,
+            config_hash=config_hash,
+            data_content_digest=data_content_digest,
+            status="COMMITTED",
+            categories_json=categories_json,
+            sample_count=sample_count,
+            train_manifest_hashes_json=train_manifest_hashes_json,
+            source_archives_json=source_archives_json,
+            code_provenance=code_provenance,
+            local_snapshot_dir=local_snapshot_dir,
+            remote_prefix_uri=remote_prefix_uri,
+            manifest_remote_uri=manifest_remote_uri,
+            manifest_sha256=manifest_sha256,
+            contract_version=contract_version,
+            source_dataset_fingerprint=source_dataset_fingerprint,
+            validation_rules_version=validation_rules_version,
+            validation_config_hash=validation_config_hash,
+            quality_extractor_version=quality_extractor_version,
+            quality_config_hash=quality_config_hash,
+            fg_method_version=fg_method_version,
+            normalization_version=normalization_version,
+            dependency_env_fingerprint=dependency_env_fingerprint,
+            provenance_json=provenance_json,
+            telemetry_cutoff_utc=telemetry_cutoff_utc,
+            run_id=effective_run_id,
+            committed_at=_utcnow(),
+        )
+        self.session.add(snap)
+        self.session.flush()
+        return snap
+
     def fail_snapshot(self, snapshot_id: str) -> None:
         snap = self.session.get(GoldSnapshot, snapshot_id)
-        if snap is not None and snap.status != "COMMITTED":
+        if snap is not None and snap.status not in ("COMMITTED", "REMOTE_COMMITTED"):
             snap.status = "FAILED"
             self.session.flush()
 
     def record_gold_export(self, **kwargs: Any) -> GoldExport:
         snapshot_id = kwargs.get("snapshot_id")
         table_name = kwargs["table_name"]
+        if kwargs.get("run_id") is not None:
+            if self.session.get(PipelineRun, kwargs["run_id"]) is None:
+                kwargs = {**kwargs, "run_id": None}
         if snapshot_id is not None:
             existing = self.session.execute(
                 select(GoldExport).where(

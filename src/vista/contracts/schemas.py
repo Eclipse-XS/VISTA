@@ -21,12 +21,48 @@ from vista.storage.base import (
     sha256_file,
 )
 
-CONTRACT_VERSION = "contracts_v2"
+CONTRACT_VERSION = "contracts_v3"
+CONTRACT_VERSION_V2 = "contracts_v2"
 LEGACY_CONTRACT_VERSION = "contracts_v1"
+XYZ_CONTRACT_VERSION = "xyz_v1"
 
 
 class DataContractViolationError(ValueError):
     """Raised when a Bronze, Silver, or Gold artifact violates its explicit data contract."""
+
+
+@dataclass(frozen=True)
+class OrganizedXYZMetadata:
+    """Explicit versioned geometry metadata accompanying optional organized XYZ tensors.
+
+    IMPORTANT SCIENTIFIC LIMITATION:
+    Matching image dimensions `(H, W)` between RGB and organized XYZ confirms pixel-grid
+    correspondence as distributed by MVTec 3D-AD, NOT an independently verified physical
+    camera calibration proof (official benchmark releases do not expose camera intrinsics
+    or stereo/structured-light calibration matrices).
+    """
+
+    contract_version: str = XYZ_CONTRACT_VERSION
+    coordinate_system: str = "camera_sensor_frame_mvtec_3d_ad"
+    units: str = "meters"
+    invalid_point_convention: str = "zero_depth_or_nonfinite_masked_by_valid_mask"
+    pixel_aligned_with_rgb: bool = True
+    physical_calibration_verified: bool = False
+    calibration_note: str = (
+        "MVTec 3D-AD provides pixel-aligned organized XYZ TIFFs matching RGB dimensions (H, W), "
+        "but does not publish camera intrinsics/extrinsics for independent physical RGB-to-3D "
+        "reprojection verification."
+    )
+    source_xyz_relpath: str = ""
+    source_xyz_sha256: str = ""
+    bronze_archive_relpath: str = ""
+    dataset_version: str = ""
+    preprocessing_version: str = ""
+    preprocessing_config_hash: str = ""
+    original_dtype: str = ""
+    shape: tuple[int, int, int] = (0, 0, 3)
+    valid_point_count: int = 0
+    invalid_point_count: int = 0
 
 
 GOLD_SCHEMAS: dict[str, pa.Schema] = {
@@ -70,6 +106,7 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
             ("sample_pk", pa.int64()),
             ("run_id", pa.string()),
             ("validation_version", pa.string()),
+            ("validation_config_hash", pa.string()),
             ("status", pa.string()),
             ("rgb_present", pa.bool_()),
             ("xyz_present", pa.bool_()),
@@ -112,6 +149,8 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
             ("run_id", pa.string()),
             ("preprocessing_version", pa.string()),
             ("config_hash", pa.string()),
+            ("quality_extractor_version", pa.string()),
+            ("quality_config_hash", pa.string()),
             ("rgb_brightness_mean", pa.float64()),
             ("rgb_brightness_std", pa.float64()),
             ("rgb_contrast_rms", pa.float64()),
@@ -175,6 +214,9 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
             ("category_name", pa.string()),
             ("preprocessing_version", pa.string()),
             ("config_hash", pa.string()),
+            ("quality_extractor_version", pa.string()),
+            ("quality_config_hash", pa.string()),
+            ("fg_method_version", pa.string()),
             ("norm_version", pa.string()),
             ("train_manifest_hash", pa.string()),
             ("train_sample_count", pa.int64()),
@@ -304,6 +346,8 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
             ("sample_id", pa.string()),
             ("rgb_relpath", pa.string()),
             ("rgb_sha256", pa.string()),
+            ("xyz_relpath", pa.string()),
+            ("xyz_sha256", pa.string()),
             ("bronze_archive_relpath", pa.string()),
             ("validation_status", pa.string()),
             ("preprocessing_version", pa.string()),
@@ -355,6 +399,8 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
             ("is_anomalous_benchmark", pa.bool_()),
             ("rgb_relpath", pa.string()),
             ("rgb_sha256", pa.string()),
+            ("xyz_relpath", pa.string()),
+            ("xyz_sha256", pa.string()),
             ("bronze_archive_relpath", pa.string()),
             ("gt_relpath", pa.string()),
             ("gt_sha256", pa.string()),
@@ -389,20 +435,38 @@ GOLD_SCHEMAS: dict[str, pa.Schema] = {
 }
 
 
-# Preserve exact contracts_v1 schemas so previously committed immutable snapshots remain verifiable
+# Preserve exact contracts_v1 and contracts_v2 schemas so previously committed immutable snapshots remain verifiable
+_V3_ONLY_FIELDS: dict[str, set[str]] = {
+    "validation_results": {"validation_config_hash"},
+    "quality_metrics": {"quality_extractor_version", "quality_config_hash"},
+    "normalization_artifacts": {
+        "quality_extractor_version",
+        "quality_config_hash",
+        "fg_method_version",
+    },
+    "training_ready_samples": {"xyz_relpath", "xyz_sha256"},
+    "evaluation_samples": {"xyz_relpath", "xyz_sha256"},
+}
+
 _V2_ONLY_FIELDS: dict[str, set[str]] = {
     "silver_artifacts": {"shard_relpath", "shard_member_path"},
     "training_ready_samples": {"bronze_archive_relpath", "silver_shard_relpath", "silver_member_path"},
     "evaluation_samples": {"bronze_archive_relpath", "silver_shard_relpath", "silver_member_path"},
 }
 
+GOLD_SCHEMAS_V2: dict[str, pa.Schema] = {
+    name: pa.schema([f for f in schema if f.name not in _V3_ONLY_FIELDS.get(name, set())])
+    for name, schema in GOLD_SCHEMAS.items()
+}
+
 GOLD_SCHEMAS_V1: dict[str, pa.Schema] = {
     name: pa.schema([f for f in schema if f.name not in _V2_ONLY_FIELDS.get(name, set())])
-    for name, schema in GOLD_SCHEMAS.items()
+    for name, schema in GOLD_SCHEMAS_V2.items()
 }
 
 GOLD_SCHEMAS_BY_VERSION: dict[str, dict[str, pa.Schema]] = {
     LEGACY_CONTRACT_VERSION: GOLD_SCHEMAS_V1,
+    CONTRACT_VERSION_V2: GOLD_SCHEMAS_V2,
     CONTRACT_VERSION: GOLD_SCHEMAS,
 }
 
@@ -526,6 +590,158 @@ def validate_silver_npz_contract(
                 f"Silver normals shape/dtype mismatch: {normals.shape}/{normals.dtype}"
             )
     return arrays
+
+
+def validate_organized_xyz_contract(
+    xyz: np.ndarray,
+    *,
+    expected_hw: tuple[int, int],
+    depth: np.ndarray,
+    valid_mask: np.ndarray,
+    zero_depth_epsilon: float = 1e-6,
+    max_abs_coordinate: float = 100.0,
+    depth_atol: float = 1e-5,
+) -> np.ndarray:
+    """Validate an organized `(H, W, 3)` Bronze XYZ point cloud against RGB and Silver depth contracts.
+
+    Returns a contiguous `float32 (H, W, 3)` array preserving source coordinate values.
+    """
+    arr = np.asarray(xyz)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise DataContractViolationError(
+            f"Organized XYZ must have shape (H, W, 3), got {arr.shape}"
+        )
+    if arr.shape[:2] != expected_hw:
+        raise DataContractViolationError(
+            f"Spatial correspondence mismatch: XYZ {arr.shape[:2]} != expected RGB {expected_hw}"
+        )
+    if depth.shape != expected_hw or valid_mask.shape != expected_hw:
+        raise DataContractViolationError(
+            f"Silver depth/valid_mask shape mismatch against expected RGB {expected_hw}: "
+            f"depth={depth.shape}, valid_mask={valid_mask.shape}"
+        )
+    if not np.issubdtype(arr.dtype, np.floating):
+        raise DataContractViolationError(
+            f"Organized XYZ must have floating-point coordinates, got dtype={arr.dtype}"
+        )
+
+    xyz_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    valid_bool = valid_mask.astype(bool)
+    finite_mask = np.isfinite(xyz_f32).all(axis=2)
+
+    if np.any(valid_bool & ~finite_mask):
+        bad_cnt = int(np.sum(valid_bool & ~finite_mask))
+        raise DataContractViolationError(
+            f"XYZ contract violation: {bad_cnt} valid_mask==1 pixels have non-finite XYZ coordinates"
+        )
+
+    if np.any(valid_bool):
+        z_valid = xyz_f32[:, :, 2][valid_bool]
+        d_valid = depth[valid_bool]
+        if not np.all(np.isfinite(d_valid)):
+            raise DataContractViolationError(
+                "Silver depth contract violation: non-finite depth at valid_mask==1 pixels"
+            )
+        if not np.allclose(z_valid, d_valid, atol=depth_atol, rtol=0.0):
+            max_diff = float(np.max(np.abs(z_valid - d_valid)))
+            raise DataContractViolationError(
+                f"XYZ Z-component disagrees with Silver depth on valid pixels (max |dz|={max_diff:.6g} > {depth_atol})"
+            )
+        if np.any(np.abs(z_valid) <= zero_depth_epsilon):
+            raise DataContractViolationError(
+                "XYZ contract violation: |Z| <= zero_depth_epsilon at valid_mask==1 pixels"
+            )
+        valid_coords = xyz_f32[valid_bool]
+        if np.any(np.abs(valid_coords) > max_abs_coordinate):
+            raise DataContractViolationError(
+                f"XYZ contract violation: coordinate exceeds max_abs_coordinate={max_abs_coordinate} at valid pixels"
+            )
+
+    invalid_bool = ~valid_bool
+    if np.any(invalid_bool):
+        if np.any(np.isfinite(depth[invalid_bool])):
+            raise DataContractViolationError(
+                "Silver depth contract violation: finite depth at valid_mask==0 pixels"
+            )
+        # Every invalid pixel must be either non-finite, zero-depth (|Z| <= eps), or out-of-bounds
+        z_safe = np.where(finite_mask, xyz_f32[:, :, 2], 0.0)
+        in_bounds = (
+            finite_mask
+            & (np.abs(np.where(finite_mask, xyz_f32[:, :, 0], 0.0)) <= max_abs_coordinate)
+            & (np.abs(np.where(finite_mask, xyz_f32[:, :, 1], 0.0)) <= max_abs_coordinate)
+            & (np.abs(z_safe) <= max_abs_coordinate)
+            & (np.abs(z_safe) > zero_depth_epsilon)
+        )
+        if np.any(invalid_bool & in_bounds):
+            cnt = int(np.sum(invalid_bool & in_bounds))
+            raise DataContractViolationError(
+                f"XYZ/valid_mask inconsistency: {cnt} pixels marked invalid have valid finite in-bounds XYZ"
+            )
+
+    return xyz_f32
+
+
+def validate_silver_geometry_consistency(
+    *,
+    depth: np.ndarray,
+    valid_mask: np.ndarray,
+    normals: np.ndarray | None,
+    unit_atol: float = 1e-3,
+) -> dict[str, float | int | bool]:
+    """Verify unit-length, orientation, and NaN missing-normal conventions for Silver geometry."""
+    valid_bool = valid_mask.astype(bool)
+    if np.any(valid_bool & ~np.isfinite(depth)):
+        raise DataContractViolationError("Silver depth contains non-finite values inside valid_mask")
+    if np.any((~valid_bool) & np.isfinite(depth)):
+        raise DataContractViolationError("Silver depth contains finite values outside valid_mask")
+
+    if normals is None:
+        return {
+            "has_normals": False,
+            "finite_normal_count": 0,
+            "nan_normal_count": int(depth.size),
+        }
+
+    if normals.shape != (*depth.shape, 3) or normals.dtype != np.float32:
+        raise DataContractViolationError(
+            f"Silver normals must be float32 (*depth.shape, 3), got {normals.shape}/{normals.dtype}"
+        )
+
+    any_nan = np.isnan(normals).any(axis=2)
+    all_nan = np.isnan(normals).all(axis=2)
+    if np.any(any_nan & ~all_nan):
+        raise DataContractViolationError(
+            "Silver normals contain partial NaN components; missing normals must be all-NaN (NaN, NaN, NaN)"
+        )
+    finite_norm_mask = np.isfinite(normals).all(axis=2)
+    if np.any(finite_norm_mask & ~valid_bool):
+        raise DataContractViolationError(
+            "Silver normals contain finite vectors on valid_mask==0 pixels"
+        )
+    if np.any(finite_norm_mask):
+        vecs = normals[finite_norm_mask]
+        norms = np.linalg.norm(vecs, axis=1)
+        # Missing normals MUST be NaN, never (0, 0, 0)
+        if np.any(norms < 0.5):
+            raise DataContractViolationError(
+                "Zero-magnitude normal detected; missing normals must be NaN to distinguish from valid normals"
+            )
+        max_unit_err = float(np.max(np.abs(norms - 1.0)))
+        if max_unit_err > unit_atol:
+            raise DataContractViolationError(
+                f"Silver normals are not unit-length (max | ||n|| - 1 | = {max_unit_err:.6g} > {unit_atol})"
+            )
+        # Camera-facing convention: negative Z direction for +Z depth
+        if np.any(vecs[:, 2] > 1e-5):
+            max_z = float(np.max(vecs[:, 2]))
+            raise DataContractViolationError(
+                f"Silver normal orientation violation: expected n_z <= 0 (camera-facing), got max n_z={max_z:.6g}"
+            )
+    return {
+        "has_normals": True,
+        "finite_normal_count": int(np.sum(finite_norm_mask)),
+        "nan_normal_count": int(np.sum(all_nan)),
+    }
 
 
 def verify_snapshot_directory(snapshot_dir: Path) -> SnapshotVerificationResult:

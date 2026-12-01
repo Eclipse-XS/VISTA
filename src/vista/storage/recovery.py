@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tarfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path, PurePosixPath
@@ -67,6 +68,14 @@ def validate_archive_member_path(member_name: str) -> str:
     return pure.as_posix()
 
 
+def _normalize_for_containment(path: Path) -> Path:
+    """Normalize resolved paths consistently on Windows where existing long paths gain `\\\\?\\`."""
+    raw = str(path.resolve())
+    if os.name == "nt" and raw.startswith("\\\\?\\") and not raw.startswith("\\\\?\\UNC\\"):
+        raw = raw[4:]
+    return Path(raw)
+
+
 def _validate_tarinfo_safe(
     member: tarfile.TarInfo,
     dest_resolved: Path,
@@ -87,8 +96,10 @@ def _validate_tarinfo_safe(
         )
 
     norm_rel = validate_archive_member_path(target_rel)
-    target = (dest_resolved / norm_rel).resolve()
-    if target != dest_resolved and dest_resolved not in target.parents:
+    dest_norm = _normalize_for_containment(dest_resolved)
+    target = (dest_norm / norm_rel).resolve()
+    target_norm = _normalize_for_containment(target)
+    if target_norm != dest_norm and dest_norm not in target_norm.parents:
         raise ArchiveSecurityError(
             f"Tar member resolves outside destination root: {member.name!r} -> {target}"
         )
@@ -113,8 +124,8 @@ def safe_extract_tar_member(
     max_member_bytes: int = MAX_MEMBER_BYTES,
 ) -> Path:
     """Safely extract one regular file member with process-safe atomic rename, bomb guard & SHA-256."""
+    dest_root.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest_root.resolve()
-    dest_resolved.mkdir(parents=True, exist_ok=True)
     target = _validate_tarinfo_safe(
         member, dest_resolved, target_rel, max_member_bytes=max_member_bytes
     )
@@ -294,6 +305,7 @@ class ArtifactRecoveryManager:
         self.verify_checksums = verify_checksums
         self.keep_downloaded_archives = keep_downloaded_archives
         self.budget_manager = budget_manager
+        self.dataset_version = str(snapshot_manifest.get("dataset_version") or "1.0.0")
         self._locks_dir = self.local_cache_dir / ".locks"
 
         self._archives_by_cat: dict[str, dict[str, Any]] = {
@@ -330,6 +342,7 @@ class ArtifactRecoveryManager:
         expected_sha256: str | None,
         expected_size_bytes: int | None = None,
         include_extraction_headroom: bool = False,
+        extraction_expansion_factor: float = 1.5,
     ) -> Path:
         norm_remote = validate_workspace_path(remote_rel)
         with interprocess_file_lock(self._lock_for(f"dl:{norm_remote}:{local_dest}")):
@@ -366,7 +379,7 @@ class ArtifactRecoveryManager:
                 peak_req = LocalCacheBudgetManager.estimate_peak_temp_bytes(
                     est_sz,
                     include_extraction=include_extraction_headroom,
-                    expansion_factor=1.5 if include_extraction_headroom else 0.0,
+                    expansion_factor=extraction_expansion_factor if include_extraction_headroom else 0.0,
                 )
                 reserve_ctx = self.budget_manager.reserve_space(
                     peak_req,
@@ -588,13 +601,26 @@ class ArtifactRecoveryManager:
                 if lease_ctx is not None:
                     lease_ctx.__exit__(None, None, None)
 
+    def _bronze_local_base(self, category: str) -> Path:
+        if self.dataset_version == "1.0.0":
+            return self.local_bronze_root / "mvtec_3d_ad" / category
+        return self.local_bronze_root / "mvtec_3d_ad" / self.dataset_version / category
+
+    def _archive_local_path(self, arch_filename: str) -> Path:
+        if self.dataset_version == "1.0.0":
+            return self.local_cache_dir / "mvtec_3d_ad" / "archives" / arch_filename
+        return self.local_cache_dir / "mvtec_3d_ad" / self.dataset_version / "archives" / arch_filename
+
     def _resolve_bronze_archive_spec(
         self, category: str, explicit_archive_relpath: str | None = None
     ) -> tuple[str, str, str | None, int | None]:
         arch = self._archives_by_cat.get(category)
         if arch is not None:
             filename = str(arch["archive_filename"])
-            rel = str(arch.get("relative_path") or bronze_archive_path(category, filename))
+            rel = str(
+                arch.get("relative_path")
+                or bronze_archive_path(category, filename, dataset_version=self.dataset_version)
+            )
             sha = str(arch["sha256"]) if arch.get("sha256") else None
             sz = int(arch["size_bytes"]) if arch.get("size_bytes") else None
             return validate_workspace_path(rel), filename, sha, sz
@@ -602,7 +628,12 @@ class ArtifactRecoveryManager:
             rel = validate_workspace_path(explicit_archive_relpath)
             return rel, PurePosixPath(rel).name, None, None
         filename = f"{category}.tar.xz"
-        return bronze_archive_path(category, filename), filename, None, None
+        return (
+            bronze_archive_path(category, filename, dataset_version=self.dataset_version),
+            filename,
+            None,
+            None,
+        )
 
     def restore_bronze_file(
         self,
@@ -616,11 +647,12 @@ class ArtifactRecoveryManager:
         include_xyz: bool = False,
         lease_stack: ExitStack | None = None,
     ) -> Path:
-        """Resolve local Bronze RGB/GT file, restoring safely & process-safely from Bronze `.tar.xz`."""
+        """Resolve local Bronze RGB/GT/XYZ file, restoring safely & process-safely from Bronze `.tar.xz`."""
         norm_rel = validate_archive_member_path(relpath)
+        bronze_base = self._bronze_local_base(category)
         candidates = [
-            self.local_bronze_root / "mvtec_3d_ad" / category / category / norm_rel,
-            self.local_bronze_root / "mvtec_3d_ad" / category / norm_rel,
+            bronze_base / category / norm_rel,
+            bronze_base / norm_rel,
         ]
         found = next((p for p in candidates if p.is_file()), None)
         if found is not None:
@@ -650,12 +682,14 @@ class ArtifactRecoveryManager:
         arch_rel, arch_filename, arch_sha, arch_sz = self._resolve_bronze_archive_spec(
             category, explicit_archive_relpath
         )
-        dest_cat_root = self.local_bronze_root / "mvtec_3d_ad" / category / category
+        dest_cat_root = bronze_base / category
         restored = dest_cat_root / norm_rel
         if lease_stack is not None and self.budget_manager is not None:
             lease_stack.enter_context(self.budget_manager.acquire_lease(restored))
 
-        with interprocess_file_lock(self._lock_for(f"bronze_extract:{category}:{split}:{include_gt}")):
+        with interprocess_file_lock(
+            self._lock_for(f"bronze_extract:{self.dataset_version}:{category}:{split}:{include_gt}:{include_xyz}")
+        ):
             if restored.is_file():
                 if self.verify_checksums and expected_sha256:
                     if sha256_file(restored) != expected_sha256:
@@ -666,7 +700,7 @@ class ArtifactRecoveryManager:
                         )
                 return restored
 
-            local_archive = self.local_cache_dir / "mvtec_3d_ad" / "archives" / arch_filename
+            local_archive = self._archive_local_path(arch_filename)
             archive_existed_before = local_archive.is_file()
             verified_archive = self._download_verified(
                 arch_rel,
@@ -674,6 +708,7 @@ class ArtifactRecoveryManager:
                 expected_sha256=arch_sha,
                 expected_size_bytes=arch_sz,
                 include_extraction_headroom=True,
+                extraction_expansion_factor=3.5 if include_xyz else 1.5,
             )
 
             allowed_modalities = {"rgb"}
@@ -749,8 +784,8 @@ class ArtifactRecoveryManager:
     ) -> dict[str, Any]:
         """Deterministically hydrate Bronze RGB/GT (and optionally XYZ) + Silver shards for `category`."""
         arch_rel, arch_filename, arch_sha, arch_sz = self._resolve_bronze_archive_spec(category)
-        local_archive = self.local_cache_dir / "mvtec_3d_ad" / "archives" / arch_filename
-        dest_cat_root = self.local_bronze_root / "mvtec_3d_ad" / category / category
+        local_archive = self._archive_local_path(arch_filename)
+        dest_cat_root = self._bronze_local_base(category) / category
         allowed_modalities = {"rgb"}
         if include_gt:
             allowed_modalities.add("gt")
@@ -758,7 +793,11 @@ class ArtifactRecoveryManager:
             allowed_modalities.add("xyz")
         split_set = set(splits)
 
-        with interprocess_file_lock(self._lock_for(f"hydrate:{category}:{','.join(sorted(splits))}")):
+        with interprocess_file_lock(
+            self._lock_for(
+                f"hydrate:{self.dataset_version}:{category}:{','.join(sorted(splits))}:{include_gt}:{include_xyz}"
+            )
+        ):
             archive_existed_before = local_archive.is_file()
             verified_archive = self._download_verified(
                 arch_rel,
@@ -766,6 +805,7 @@ class ArtifactRecoveryManager:
                 expected_sha256=arch_sha,
                 expected_size_bytes=arch_sz,
                 include_extraction_headroom=True,
+                extraction_expansion_factor=3.5 if include_xyz else 1.5,
             )
             bronze_count = self._extract_bronze_stream(
                 verified_archive,
@@ -856,6 +896,21 @@ class ArtifactRecoveryManager:
                     raise ArchiveSecurityError(
                         f"Archive bomb guard: extracted bytes from {archive_path} exceed {max_total_bytes}"
                     )
-                safe_extract_tar_member(tf, member, dest_cat_root, sub_rel)
+                if self.budget_manager is not None and member.size > 0:
+                    with self.budget_manager.reserve_space(
+                        member.size,
+                        label=f"extract_bronze:{category}:{sub_rel}",
+                        protected_paths={target},
+                    ) as res:
+                        safe_extract_tar_member(tf, member, dest_cat_root, sub_rel)
+                        res.reconcile(target.stat().st_size)
+                    self.budget_manager.record_artifact(
+                        target,
+                        sha256=None,
+                        verified_remote=True,
+                        kind="bronze_xyz" if sub_rel.lower().endswith((".tiff", ".tif")) else "bronze_file",
+                    )
+                else:
+                    safe_extract_tar_member(tf, member, dest_cat_root, sub_rel)
                 extracted += 1
         return extracted

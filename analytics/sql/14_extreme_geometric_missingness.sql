@@ -15,5 +15,5 @@ INNER JOIN main.dim_sample s
     ON q.sample_pk = s.sample_pk
 LEFT JOIN main.fct_ml_normalized_features nf
     ON q.sample_pk = nf.sample_pk
-ORDER BY q.fg_missing_3d_ratio DESC NULLS LAST, q.missing_point_ratio DESC
+ORDER BY q.fg_missing_3d_ratio DESC NULLS LAST, q.missing_point_ratio DESC NULLS LAST, q.sample_key ASC
 LIMIT 20;

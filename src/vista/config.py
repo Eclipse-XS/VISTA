@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -129,8 +131,64 @@ class DatabaseConfig:
         )
 
 
+def canonical_config_sha256(payload: dict[str, Any]) -> str:
+    """Return a deterministic full 64-hex SHA-256 over canonical JSON configuration."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+_TRACKED_ENV_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "scipy",
+    "pyarrow",
+    "opencv-python-headless",
+    "tifffile",
+    "pillow",
+    "duckdb",
+    "dbt-duckdb",
+    "sqlalchemy",
+    "psycopg",
+)
+
+
+def dependency_environment_fingerprint() -> tuple[str, dict[str, str]]:
+    """Deterministic SHA-256 fingerprint of core scientific/DE dependency versions.
+
+    Deliberately excludes hostnames, filesystem paths, credentials, and logging levels.
+    """
+    versions: dict[str, str] = {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+    }
+    for pkg in _TRACKED_ENV_PACKAGES:
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            versions[pkg] = "not-installed"
+    return canonical_config_sha256(versions), versions
+
+
+def source_dataset_fingerprint(source_archives: Sequence[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over the scoped Bronze source archive inventory & checksums."""
+    canonical = sorted(
+        (
+            {
+                "category_name": str(a.get("category_name") or ""),
+                "dataset_version": str(a.get("dataset_version") or ""),
+                "archive_filename": str(a.get("archive_filename") or ""),
+                "sha256": str(a.get("sha256") or ""),
+                "size_bytes": int(a.get("size_bytes") or 0),
+            }
+            for a in source_archives
+        ),
+        key=lambda x: (x["dataset_version"], x["category_name"], x["archive_filename"]),
+    )
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 @dataclass(frozen=True)
 class ValidationConfig:
+    rules_version: str = "val_v1"
     expected_rgb_channels: int = 3
     expected_xyz_channels: int = 3
     min_valid_3d_ratio_warn: float = 0.25
@@ -139,6 +197,23 @@ class ValidationConfig:
     max_abs_coordinate: float = 100.0
     detect_near_duplicates: bool = True
     near_duplicate_dhash_distance: int = 2
+
+    def canonical_dict(self) -> dict[str, Any]:
+        return {
+            "rules_version": self.rules_version,
+            "expected_rgb_channels": int(self.expected_rgb_channels),
+            "expected_xyz_channels": int(self.expected_xyz_channels),
+            "min_valid_3d_ratio_warn": float(self.min_valid_3d_ratio_warn),
+            "min_valid_3d_ratio_fail": float(self.min_valid_3d_ratio_fail),
+            "zero_depth_epsilon": float(self.zero_depth_epsilon),
+            "max_abs_coordinate": float(self.max_abs_coordinate),
+            "detect_near_duplicates": bool(self.detect_near_duplicates),
+            "near_duplicate_dhash_distance": int(self.near_duplicate_dhash_distance),
+        }
+
+    @property
+    def config_hash(self) -> str:
+        return canonical_config_sha256(self.canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -174,9 +249,30 @@ class PreprocessingConfig:
 
 @dataclass(frozen=True)
 class QualityConfig:
+    extractor_version: str = "qual_v1"
+    fg_method_version: str = "fg_otsu_plane_v1"
+    norm_version: str = "norm_v1"
     underexposed_threshold: int = 15
     overexposed_threshold: int = 240
     outlier_robust_z_threshold: float = 3.5
+
+    def canonical_dict(self) -> dict[str, Any]:
+        return {
+            "extractor_version": self.extractor_version,
+            "fg_method_version": self.fg_method_version,
+            "norm_version": self.norm_version,
+            "underexposed_threshold": int(self.underexposed_threshold),
+            "overexposed_threshold": int(self.overexposed_threshold),
+            "outlier_robust_z_threshold": float(self.outlier_robust_z_threshold),
+        }
+
+    @property
+    def config_hash(self) -> str:
+        return canonical_config_sha256(self.canonical_dict())
+
+
+DEFAULT_VALIDATION_CONFIG_HASH: str = ValidationConfig().config_hash
+DEFAULT_QUALITY_CONFIG_HASH: str = QualityConfig().config_hash
 
 
 @dataclass(frozen=True)

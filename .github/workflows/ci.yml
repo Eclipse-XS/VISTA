@@ -62,12 +62,19 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      - name: Install PostgreSQL client tools (pg_dump / pg_restore)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          pg_dump --version
+          pg_restore --version
+
       - name: Install VISTA and dev dependencies (constrained)
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" -c constraints/base.txt
 
-      - name: Run mandatory PostgreSQL clean-install & migration suite
+      - name: Run mandatory PostgreSQL clean-install, migration & disaster-recovery suite
         env:
           VISTA_PG_HOST: 127.0.0.1
           VISTA_PG_PORT: "5432"

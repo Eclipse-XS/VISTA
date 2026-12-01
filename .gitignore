@@ -30,6 +30,8 @@ data/silver/
 data/gold/
 data/quarantine/
 data/warehouse/
+data/backups/
+*.dump
 *.tar.xz
 *.tar.gz
 *.zip

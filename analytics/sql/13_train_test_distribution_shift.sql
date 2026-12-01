@@ -12,4 +12,4 @@ SELECT
     shift_in_train_sd
 FROM main.mart_split_distribution_shift
 WHERE split IN ('validation', 'test')
-ORDER BY category_name, split, ABS(shift_in_train_sd) DESC;
+ORDER BY category_name, split, ABS(shift_in_train_sd) DESC NULLS LAST, feature_name ASC;

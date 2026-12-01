@@ -28,6 +28,7 @@ from vista.contracts import (
     VistaMultimodalDataset,
     verify_snapshot_directory,
 )
+from vista.contracts.schemas import CONTRACT_VERSION
 from vista.ingestion.ingestor import ingest_category_to_bronze
 from vista.metadata.database import DatabaseSessionManager, create_db_engine, init_db
 from vista.metadata.models import ArtifactLineage, SilverArtifact
@@ -175,7 +176,7 @@ def test_ingest_publish_cleanup_recover_all_partitions_e2e(tmp_path: Path) -> No
             assert storage.exists(obj_uri.removeprefix(ws_prefix))
 
     manifest = json.loads((snap.local_snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["contract_version"] == "contracts_v2"
+    assert manifest["contract_version"] == CONTRACT_VERSION
     assert len(manifest["silver_shards"]) == 3
     for shard_meta in manifest["silver_shards"]:
         assert shard_meta["sha256"] and shard_meta["md5"]

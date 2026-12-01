@@ -1,4 +1,4 @@
--- Grain: 1 row per sample x validation_version
+-- Grain: 1 row per sample x validation_version x validation_config_hash
 SELECT
     v.validation_id,
     v.sample_pk,
@@ -8,6 +8,7 @@ SELECT
     s.defect_type,
     v.run_id,
     v.validation_version,
+    v.validation_config_hash,
     v.validation_status AS status,
     v.rgb_present,
     v.xyz_present,

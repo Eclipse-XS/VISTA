@@ -23,6 +23,9 @@ import numpy as np
 from vista.config import QualityConfig
 
 FG_METHOD_VERSION = "fg_otsu_plane_v1"
+SUPPORTED_FG_METHOD_VERSIONS: frozenset[str] = frozenset(
+    {"fg_otsu_plane_v1", "fg_otsu_holefill_lcc_v2"}
+)
 
 
 @dataclass(frozen=True)
@@ -189,8 +192,18 @@ def compute_foreground_quality(
     h, w = lum.shape
     total_px = float(max(h * w, 1))
 
+    fg_method = quality_cfg.fg_method_version
+    if fg_method not in SUPPORTED_FG_METHOD_VERSIONS:
+        raise ValueError(
+            f"Unsupported foreground strategy version {fg_method!r}; "
+            f"supported={sorted(SUPPORTED_FG_METHOD_VERSIONS)}"
+        )
+
     fg_rgb = segment_rgb_foreground(lum)
     fg_3d, height_map, plane_inlier_ratio = segment_3d_plane_foreground(xyz_f, valid_3d)
+    if fg_method == "fg_otsu_holefill_lcc_v2":
+        fg_rgb = _fill_interior_holes(_keep_largest_component(fg_rgb))
+        fg_3d = _keep_largest_component(fg_3d)
 
     fg_rgb_count = int(fg_rgb.sum())
     fg_3d_count = int(fg_3d.sum())
@@ -262,7 +275,7 @@ def compute_foreground_quality(
             fg_height_above_plane_max = float(np.percentile(fg_h, 99.0))
 
     return ForegroundQualityStats(
-        fg_method_version=FG_METHOD_VERSION,
+        fg_method_version=fg_method,
         fg_area_ratio=fg_area_ratio,
         fg_3d_area_ratio=fg_3d_area_ratio,
         fg_rgb_3d_iou=fg_rgb_3d_iou,

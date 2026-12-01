@@ -28,7 +28,11 @@ from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.models import BronzeArchive, FileManifest, GoldSnapshot, Sample, SilverArtifact
 from vista.storage.base import StorageBackend, md5_file, sha256_file
 from vista.storage.budget import LocalCacheBudgetManager
-from vista.storage.paths import bronze_archive_path, gold_snapshot_file_path
+from vista.storage.paths import (
+    bronze_archive_path,
+    gold_snapshot_file_path,
+    silver_category_prefix,
+)
 
 log = get_logger(__name__)
 
@@ -129,16 +133,24 @@ def cleanup_verified_category_cache(
     3. Confirms a committed Gold snapshot explicitly covering `category` passes full local
        contract/SHA-256 verification and has its remote `manifest.json` + tables verified.
     """
-    active_silver_prefix = (
-        f"silver/mvtec_3d_ad/{cfg.preprocessing.version}_{cfg.preprocessing.config_hash}/{category}/"
+    silver_rel_prefix = silver_category_prefix(
+        cfg.preprocessing.version,
+        cfg.preprocessing.config_hash,
+        category,
+        dataset_version=cfg.dataset_version,
     )
-    silver_local_root = (
-        cfg.local_silver_dir
-        / "mvtec_3d_ad"
-        / f"{cfg.preprocessing.version}_{cfg.preprocessing.config_hash}"
-        / category
+    active_silver_prefix = f"{silver_rel_prefix}/"
+    silver_local_root = cfg.local_silver_dir / silver_rel_prefix.removeprefix("silver/")
+    local_archive_path = (
+        cfg.storage.local_cache_dir / "mvtec_3d_ad" / "archives"
+        if cfg.dataset_version == "1.0.0"
+        else cfg.storage.local_cache_dir / "mvtec_3d_ad" / cfg.dataset_version / "archives"
     )
-    local_archive_path = cfg.storage.local_cache_dir / "mvtec_3d_ad" / "archives"
+    local_bronze_cat_dir = (
+        cfg.local_bronze_dir / "mvtec_3d_ad" / category
+        if cfg.dataset_version == "1.0.0"
+        else cfg.local_bronze_dir / "mvtec_3d_ad" / cfg.dataset_version / category
+    )
 
     with db.session() as sess:
         arch = sess.execute(
@@ -233,7 +245,9 @@ def cleanup_verified_category_cache(
             )
 
     # 1. Verify remote Bronze archive (size + MD5/SHA-256 integrity)
-    remote_arch_rel = bronze_archive_path(category, arch.archive_filename)
+    remote_arch_rel = bronze_archive_path(
+        category, arch.archive_filename, dataset_version=cfg.dataset_version
+    )
     _verify_remote_object_integrity(
         storage=storage,
         remote_rel=remote_arch_rel,
@@ -328,7 +342,7 @@ def cleanup_verified_category_cache(
     )
     candidates = [
         local_archive_path / arch.archive_filename,
-        cfg.local_bronze_dir / "mvtec_3d_ad" / category,
+        local_bronze_cat_dir,
         silver_local_root,
     ]
     for target in candidates:

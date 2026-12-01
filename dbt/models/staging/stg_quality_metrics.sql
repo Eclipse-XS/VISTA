@@ -1,9 +1,22 @@
+WITH schema_stub AS (
+    SELECT
+        CAST(NULL AS VARCHAR) AS quality_extractor_version,
+        CAST(NULL AS VARCHAR) AS quality_config_hash
+    WHERE FALSE
+),
+src AS (
+    SELECT * FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/quality_metrics.parquet')
+    UNION ALL BY NAME
+    SELECT * FROM schema_stub
+)
 SELECT
     metric_id,
     sample_pk,
     run_id,
     preprocessing_version,
     config_hash,
+    quality_extractor_version,
+    quality_config_hash,
     rgb_brightness_mean,
     rgb_brightness_std,
     rgb_contrast_rms,
@@ -55,4 +68,4 @@ SELECT
     rgb_quality_outlier_flag,
     geometry_outlier_flag,
     CAST(computed_at AS TIMESTAMPTZ) AS computed_at
-FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/quality_metrics.parquet')
+FROM src

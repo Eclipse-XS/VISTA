@@ -19,6 +19,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from vista.config import DEFAULT_QUALITY_CONFIG_HASH
+
 NORM_VERSION = "norm_v1"
 _MAD_SCALE = 0.67448975
 
@@ -77,12 +79,16 @@ class FittedNormalizationBundle:
     eligible_statuses: tuple[str, ...]
     feature_params: dict[str, FeatureNormStats]
     params_sha256: str
+    quality_extractor_version: str = "qual_v1"
+    quality_config_hash: str = DEFAULT_QUALITY_CONFIG_HASH
+    fg_method_version: str = "fg_otsu_plane_v1"
 
     @property
     def artifact_key(self) -> str:
         return (
             f"{self.dataset_version}:{self.category_name}:{self.preprocessing_version}:"
-            f"{self.config_hash}:{self.norm_version}:{self.train_manifest_hash[:16]}"
+            f"{self.config_hash}:{self.quality_extractor_version}:{self.fg_method_version}:"
+            f"{self.quality_config_hash[:12]}:{self.norm_version}:{self.train_manifest_hash[:16]}"
         )
 
     def params_json(self) -> str:
@@ -122,6 +128,9 @@ def fit_train_only_normalizer(
     train_samples: Sequence[Mapping[str, Any]],
     eligible_statuses: tuple[str, ...] = ("PASS", "WARN"),
     norm_version: str = NORM_VERSION,
+    quality_extractor_version: str = "qual_v1",
+    quality_config_hash: str = DEFAULT_QUALITY_CONFIG_HASH,
+    fg_method_version: str = "fg_otsu_plane_v1",
 ) -> FittedNormalizationBundle:
     """Fit robust & standard scaling parameters exclusively on eligible training samples.
 
@@ -189,6 +198,9 @@ def fit_train_only_normalizer(
         eligible_statuses=eligible_statuses,
         feature_params=feature_params,
         params_sha256=params_sha256,
+        quality_extractor_version=quality_extractor_version,
+        quality_config_hash=quality_config_hash,
+        fg_method_version=fg_method_version,
     )
 
 

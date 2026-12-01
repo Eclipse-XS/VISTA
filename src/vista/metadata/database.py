@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from contextlib import contextmanager
-from typing import Iterator
+from datetime import datetime, timezone
+from typing import Any, Iterator
 
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from vista.config import DatabaseConfig
+from vista.config import (
+    DEFAULT_QUALITY_CONFIG_HASH,
+    DEFAULT_VALIDATION_CONFIG_HASH,
+    DatabaseConfig,
+)
 from vista.metadata.models import Base
+
+SCHEMA_VERSION = "002_transformation_versioning_and_constraints"
 
 # Additive column migrations to keep existing local PostgreSQL metadata databases backward-compatible
 _ADDITIVE_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -24,7 +33,14 @@ _ADDITIVE_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("shard_relpath", "TEXT"),
         ("shard_member_path", "TEXT"),
     ],
+    "validation_results": [
+        ("validation_config_hash", f"VARCHAR(64) NOT NULL DEFAULT '{DEFAULT_VALIDATION_CONFIG_HASH}'"),
+        ("validation_config_json", "TEXT"),
+    ],
     "quality_metrics": [
+        ("quality_extractor_version", "VARCHAR(32) NOT NULL DEFAULT 'qual_v1'"),
+        ("quality_config_hash", f"VARCHAR(64) NOT NULL DEFAULT '{DEFAULT_QUALITY_CONFIG_HASH}'"),
+        ("quality_config_json", "TEXT"),
         ("fg_method_version", "VARCHAR(32)"),
         ("fg_area_ratio", "DOUBLE PRECISION"),
         ("fg_3d_area_ratio", "DOUBLE PRECISION"),
@@ -46,7 +62,40 @@ _ADDITIVE_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("fg_height_above_plane_max", "DOUBLE PRECISION"),
         ("fg_plane_inlier_ratio", "DOUBLE PRECISION"),
     ],
+    "normalization_artifacts": [
+        ("quality_extractor_version", "VARCHAR(32) NOT NULL DEFAULT 'qual_v1'"),
+        ("quality_config_hash", f"VARCHAR(64) NOT NULL DEFAULT '{DEFAULT_QUALITY_CONFIG_HASH}'"),
+        ("fg_method_version", "VARCHAR(32) NOT NULL DEFAULT 'fg_otsu_plane_v1'"),
+    ],
+    "ml_normalized_features": [
+        ("quality_extractor_version", "VARCHAR(32) NOT NULL DEFAULT 'qual_v1'"),
+        ("quality_config_hash", f"VARCHAR(64) NOT NULL DEFAULT '{DEFAULT_QUALITY_CONFIG_HASH}'"),
+        ("fg_method_version", "VARCHAR(32) NOT NULL DEFAULT 'fg_otsu_plane_v1'"),
+    ],
+    "gold_snapshots": [
+        ("contract_version", "VARCHAR(32)"),
+        ("source_dataset_fingerprint", "VARCHAR(64)"),
+        ("validation_rules_version", "VARCHAR(32)"),
+        ("validation_config_hash", "VARCHAR(64)"),
+        ("quality_extractor_version", "VARCHAR(32)"),
+        ("quality_config_hash", "VARCHAR(64)"),
+        ("fg_method_version", "VARCHAR(32)"),
+        ("normalization_version", "VARCHAR(32)"),
+        ("dependency_env_fingerprint", "VARCHAR(64)"),
+        ("provenance_json", "TEXT"),
+    ],
 }
+
+_MIGRATION_SPECS: tuple[tuple[str, str], ...] = (
+    (
+        "001_legacy_additive_columns_and_shard_backfill",
+        "Additive stage_runs/silver_artifacts/quality_metrics/gold_exports columns and addressable Silver shard URI backfill.",
+    ),
+    (
+        SCHEMA_VERSION,
+        "Complete transformation versioning columns (validation/quality/fg/snapshot provenance) and version-scoped unique constraints.",
+    ),
+)
 
 
 def create_db_engine(config: DatabaseConfig | None = None) -> Engine:
@@ -201,10 +250,219 @@ def _apply_additive_migrations(engine: Engine) -> None:
                         )
 
 
+        # Backfill NULL transformation versioning columns on historical rows to exact v1 defaults
+        if "validation_results" in existing_tables:
+            conn.execute(
+                text(
+                    "UPDATE validation_results SET validation_config_hash = :vh "
+                    "WHERE validation_config_hash IS NULL OR validation_config_hash = ''"
+                ),
+                {"vh": DEFAULT_VALIDATION_CONFIG_HASH},
+            )
+        if "quality_metrics" in existing_tables:
+            conn.execute(
+                text(
+                    "UPDATE quality_metrics SET quality_extractor_version = 'qual_v1' "
+                    "WHERE quality_extractor_version IS NULL OR quality_extractor_version = ''"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE quality_metrics SET quality_config_hash = :qh "
+                    "WHERE quality_config_hash IS NULL OR quality_config_hash = ''"
+                ),
+                {"qh": DEFAULT_QUALITY_CONFIG_HASH},
+            )
+            conn.execute(
+                text(
+                    "UPDATE quality_metrics SET fg_method_version = 'fg_otsu_plane_v1' "
+                    "WHERE fg_method_version IS NULL OR fg_method_version = ''"
+                )
+            )
+        if "normalization_artifacts" in existing_tables:
+            conn.execute(
+                text(
+                    "UPDATE normalization_artifacts SET quality_extractor_version = 'qual_v1' "
+                    "WHERE quality_extractor_version IS NULL OR quality_extractor_version = ''"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE normalization_artifacts SET quality_config_hash = :qh "
+                    "WHERE quality_config_hash IS NULL OR quality_config_hash = ''"
+                ),
+                {"qh": DEFAULT_QUALITY_CONFIG_HASH},
+            )
+            conn.execute(
+                text(
+                    "UPDATE normalization_artifacts SET fg_method_version = 'fg_otsu_plane_v1' "
+                    "WHERE fg_method_version IS NULL OR fg_method_version = ''"
+                )
+            )
+        if "ml_normalized_features" in existing_tables:
+            conn.execute(
+                text(
+                    "UPDATE ml_normalized_features SET quality_extractor_version = 'qual_v1' "
+                    "WHERE quality_extractor_version IS NULL OR quality_extractor_version = ''"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE ml_normalized_features SET quality_config_hash = :qh "
+                    "WHERE quality_config_hash IS NULL OR quality_config_hash = ''"
+                ),
+                {"qh": DEFAULT_QUALITY_CONFIG_HASH},
+            )
+            conn.execute(
+                text(
+                    "UPDATE ml_normalized_features SET fg_method_version = 'fg_otsu_plane_v1' "
+                    "WHERE fg_method_version IS NULL OR fg_method_version = ''"
+                )
+            )
+
+        # PostgreSQL-specific idempotent unique constraint evolution (preserves all historical rows)
+        if engine.dialect.name == "postgresql":
+            existing_constraints = {
+                r[0]
+                for r in conn.execute(
+                    text("SELECT conname FROM pg_constraint WHERE contype = 'u'")
+                ).fetchall()
+            }
+            if "validation_results" in existing_tables:
+                if "uq_validation_sample_version" in existing_constraints:
+                    conn.execute(
+                        text("ALTER TABLE validation_results DROP CONSTRAINT uq_validation_sample_version")
+                    )
+                if "uq_validation_sample_ver_cfg" not in existing_constraints:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE validation_results ADD CONSTRAINT uq_validation_sample_ver_cfg "
+                            "UNIQUE (sample_pk, validation_version, validation_config_hash)"
+                        )
+                    )
+            if "quality_metrics" in existing_tables:
+                if "uq_quality_sample_ver" in existing_constraints:
+                    conn.execute(
+                        text("ALTER TABLE quality_metrics DROP CONSTRAINT uq_quality_sample_ver")
+                    )
+                if "uq_quality_sample_ver_cfg" not in existing_constraints:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE quality_metrics ADD CONSTRAINT uq_quality_sample_ver_cfg "
+                            "UNIQUE (sample_pk, preprocessing_version, config_hash, "
+                            "quality_extractor_version, quality_config_hash, fg_method_version)"
+                        )
+                    )
+            if "gold_exports" in existing_tables:
+                if "uq_gold_export_snapshot_table" not in existing_constraints:
+                    dup_exports = conn.execute(
+                        text(
+                            "SELECT 1 FROM gold_exports WHERE snapshot_id IS NOT NULL "
+                            "GROUP BY snapshot_id, table_name HAVING COUNT(*) > 1 LIMIT 1"
+                        )
+                    ).fetchone()
+                    if dup_exports is None:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE gold_exports ADD CONSTRAINT uq_gold_export_snapshot_table "
+                                "UNIQUE (snapshot_id, table_name)"
+                            )
+                        )
+
+        # Record applied migrations idempotently in schema_migrations
+        if "schema_migrations" in existing_tables:
+            applied = {
+                r[0]
+                for r in conn.execute(text("SELECT migration_id FROM schema_migrations")).fetchall()
+            }
+            now_utc = datetime.now(timezone.utc)
+            for mig_id, desc in _MIGRATION_SPECS:
+                if mig_id in applied:
+                    continue
+                chk = hashlib.sha256(
+                    json.dumps({"id": mig_id, "desc": desc}, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                conn.execute(
+                    text(
+                        "INSERT INTO schema_migrations (migration_id, description, checksum, applied_at) "
+                        "VALUES (:mid, :desc, :chk, :ts)"
+                    ),
+                    {"mid": mig_id, "desc": desc, "chk": chk, "ts": now_utc},
+                )
+
+
+def check_pre_migration(engine: Engine) -> dict[str, Any]:
+    """Run read-only pre-migration checks reporting existing tables, row counts, and pending migrations."""
+    insp = inspect(engine)
+    existing_tables = sorted(insp.get_table_names())
+    row_counts: dict[str, int] = {}
+    applied_migrations: list[str] = []
+    with engine.connect() as conn:
+        for t in existing_tables:
+            row_counts[t] = int(conn.execute(text(f'SELECT COUNT(*) FROM "{t}"')).scalar() or 0)
+        if "schema_migrations" in existing_tables:
+            applied_migrations = [
+                str(r[0])
+                for r in conn.execute(
+                    text("SELECT migration_id FROM schema_migrations ORDER BY migration_id")
+                ).fetchall()
+            ]
+    pending = [mid for mid, _ in _MIGRATION_SPECS if mid not in set(applied_migrations)]
+    return {
+        "dialect": engine.dialect.name,
+        "existing_tables": existing_tables,
+        "row_counts": row_counts,
+        "applied_migrations": applied_migrations,
+        "pending_migrations": pending,
+        "target_schema_version": SCHEMA_VERSION,
+    }
+
+
+def verify_schema_migrations(engine: Engine) -> dict[str, Any]:
+    """Run post-migration verification asserting all required tables, columns, and migration records exist."""
+    insp = inspect(engine)
+    tables = set(insp.get_table_names())
+    expected_tables = set(Base.metadata.tables.keys())
+    missing_tables = sorted(expected_tables - tables)
+    missing_columns: dict[str, list[str]] = {}
+    for tname, tbl in Base.metadata.tables.items():
+        if tname not in tables:
+            continue
+        actual_cols = {c["name"] for c in insp.get_columns(tname)}
+        expected_cols = {c.name for c in tbl.columns}
+        diff = sorted(expected_cols - actual_cols)
+        if diff:
+            missing_columns[tname] = diff
+
+    applied: list[str] = []
+    if "schema_migrations" in tables:
+        with engine.connect() as conn:
+            applied = [
+                str(r[0])
+                for r in conn.execute(
+                    text("SELECT migration_id FROM schema_migrations ORDER BY migration_id")
+                ).fetchall()
+            ]
+    ok = (not missing_tables) and (not missing_columns) and (SCHEMA_VERSION in applied)
+    if not ok:
+        raise RuntimeError(
+            f"Schema verification failed: missing_tables={missing_tables}, "
+            f"missing_columns={missing_columns}, applied={applied}, expected={SCHEMA_VERSION}"
+        )
+    return {
+        "ok": True,
+        "dialect": engine.dialect.name,
+        "schema_version": SCHEMA_VERSION,
+        "applied_migrations": applied,
+        "table_count": len(tables),
+    }
+
+
 def init_db(engine: Engine) -> None:
-    """Idempotently create all VISTA operational metadata tables and additive column upgrades."""
+    """Idempotently create all VISTA operational metadata tables and versioned additive upgrades."""
     Base.metadata.create_all(engine)
     _apply_additive_migrations(engine)
+    verify_schema_migrations(engine)
 
 
 class DatabaseSessionManager:
@@ -223,3 +481,48 @@ class DatabaseSessionManager:
             raise
         finally:
             sess.close()
+
+    @contextmanager
+    def read_only_snapshot_session(self) -> Iterator[Session]:
+        """Open a single transactionally consistent read-only session for Gold extraction.
+
+        Consistency guarantees by backend:
+        - PostgreSQL: explicitly starts a `REPEATABLE READ` + `READ ONLY` transaction
+          (`BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`) and pins the MVCC
+          snapshot immediately so all source queries observe one coherent database revision
+          even while concurrent writers commit unrelated updates.
+        - SQLite: opens a read-only connection transaction (`PRAGMA query_only = ON`) with
+          deferred read lock semantics. Note: SQLite does NOT provide identical multi-writer
+          MVCC concurrency semantics to PostgreSQL `REPEATABLE READ`.
+        """
+        if self.engine.dialect.name == "postgresql":
+            conn = self.engine.connect().execution_options(
+                isolation_level="REPEATABLE READ",
+                postgresql_readonly=True,
+            )
+            sess = Session(bind=conn, expire_on_commit=False, autoflush=False)
+            try:
+                # Establish the MVCC snapshot boundary immediately upon entering the context.
+                sess.execute(text("SELECT 1"))
+                yield sess
+            finally:
+                sess.rollback()
+                sess.close()
+                conn.close()
+        else:
+            conn = self.engine.connect()
+            sess = Session(bind=conn, expire_on_commit=False, autoflush=False)
+            try:
+                if self.engine.dialect.name == "sqlite":
+                    conn.exec_driver_sql("PRAGMA query_only = ON")
+                sess.execute(text("SELECT 1"))
+                yield sess
+            finally:
+                sess.rollback()
+                sess.close()
+                if self.engine.dialect.name == "sqlite":
+                    try:
+                        conn.exec_driver_sql("PRAGMA query_only = OFF")
+                    except Exception:
+                        pass
+                conn.close()

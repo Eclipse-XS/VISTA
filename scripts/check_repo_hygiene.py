@@ -17,6 +17,7 @@ FORBIDDEN_EXTENSIONS = {
     ".tif",
     ".parquet",
     ".duckdb",
+    ".dump",
     ".npz",
     ".npy",
     ".pt",

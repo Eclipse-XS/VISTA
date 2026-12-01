@@ -52,11 +52,19 @@ docker compose up -d postgres
 ## 3. Canonical Configuration Surface
 
 ### `configs/vista.yaml` (Committed, Non-Secret)
-- `project.*`: `dataset_name`, `dataset_version`, official MVTec URLs & license attribution.
+- `project.*`: `dataset_name`, `dataset_version` (non-`1.0.0` versions isolate Bronze/Silver paths under `<ver>/`), official MVTec URLs & license attribution.
 - `categories.<name>`: official URL, `archive_filename`, `approx_size_mb`, `material_type`.
-- `validation.*`: channel, coordinate bounds (`100.0 m`), depth epsilon (`1e-6 m`), near-duplicate dHash threshold (`2`).
-- `preprocessing.*`: `version` (`silver_v1`), `normal_max_step_meters` (`0.05`), `batch_size` (`32`). Changing canonical fields automatically changes `config_hash` and creates a new distinguishable Gold snapshot.
-- `cache.max_local_cache_gb` (`6.0`) and `cache.min_free_disk_gb` (`2.0`): operational disk budget & headroom enforced atomically via `LocalCacheBudgetManager.reserve_space()`.
+- `validation.*`: `rules_version` (`val_v1`), channel checks, coordinate bounds (`100.0 m`), depth epsilon (`1e-6 m`), near-duplicate dHash threshold (`2`); hashed via `ValidationConfig.config_hash`.
+- `preprocessing.*`: `version` (`silver_v1`), `normal_max_step_meters` (`0.05`), `normal_min_valid_neighbor_ratio` (`0.15`), `zero_depth_epsilon` (`1e-6`), `save_depth_preview_png` (`true`). Meaningful fields hash to `config_hash`; irrelevant runtime-only fields (`batch_size`) are excluded from `config_hash` and `snapshot_id`.
+- `quality.*`: `extractor_version` (`qual_v1`), `fg_method_version` (`fg_otsu_plane_v1` or `fg_otsu_holefill_lcc_v2`), `norm_version` (`norm_v1`), exposure/outlier/plane thresholds; hashed via `QualityConfig.config_hash`.
+- `cache.max_local_cache_gb` (`6.0`) and `cache.min_free_disk_gb` (`2.0`): operational disk budget & headroom enforced atomically via `LocalCacheBudgetManager.reserve_space()` across archive downloads, Silver shards, and optional `include_xyz=True` extractions.
+
+### Operational Recovery & Historical Analytics CLI Surface
+- `python -m vista reconcile-snapshots [--snapshot-id <id>] [--repair-latest] [--no-remote]` — idempotently reconciles PostgreSQL, local Gold directories, and remote snapshots.
+- `python -m vista backup-db [--output-dir <dir>] [--backup-id <id>] [--upload] [--keep-last 5]` — creates and verifies a consistent PostgreSQL custom backup (`pg_backup_v1`).
+- `python -m vista verify-backup <backup_dir>` — validates backup manifest credential hygiene, SHA-256/MD5 checksums, and `pg_restore --list` archive readability.
+- `python -m vista restore-db <backup_dir> [--clean] [--reconcile-snapshots]` — restores verified backup into target PostgreSQL DB, runs `verify_schema_migrations()` + exact row-count validation, and optionally reconstructs committed Gold snapshots.
+- `python -m vista analytics [--snapshot-id <id>] [--telemetry-dir <dir>] [--snapshot-telemetry] [--output-dir <dir>]` — builds DuckDB/dbt warehouse and reports for either `LATEST_SNAPSHOT.json` or an explicit historical `snapshot_id` (fails closed if absent; isolates historical DuckDB under `data/warehouse/snapshots/<id>/` and emits `analytical_run_manifest.json`).
 
 ### `.env` (Local Only — Never Committed; Template: `configs/.env.example`)
 | Variable | Default | Purpose |

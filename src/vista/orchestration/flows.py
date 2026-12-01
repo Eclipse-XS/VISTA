@@ -382,13 +382,15 @@ def analytics_task(
             snapshot_dir=snap_path,
             telemetry_dir=Path(tel["telemetry_dir"]),
         )
-        sql_res = execute_analytical_sql_suite(cfg)
+        sql_res = execute_analytical_sql_suite(cfg, db_path=Path(dbt_res["duckdb_path"]))
         rep_res = generate_eda_figures_and_reports(
             cfg,
             sql_res,
             snapshot_id=dbt_res["snapshot_id"],
+            snapshot_dir=Path(dbt_res["snapshot_dir"]),
             manifest_sha256=dbt_res["manifest_sha256"],
             telemetry_meta=tel,
+            db_path=Path(dbt_res["duckdb_path"]),
         )
         summary = {
             "snapshot_id": dbt_res["snapshot_id"],

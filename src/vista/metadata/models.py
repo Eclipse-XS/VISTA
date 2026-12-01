@@ -18,6 +18,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from vista.config import DEFAULT_QUALITY_CONFIG_HASH, DEFAULT_VALIDATION_CONFIG_HASH
+
 # Canonical operational status taxonomies
 PIPELINE_TERMINAL_STATUSES: frozenset[str] = frozenset({"SUCCEEDED", "FAILED", "INTERRUPTED"})
 PIPELINE_INTERMEDIATE_STATUSES: frozenset[str] = frozenset({"RUNNING"})
@@ -27,7 +29,9 @@ STAGE_TERMINAL_STATUSES: frozenset[str] = frozenset({"SUCCEEDED", "FAILED", "INT
 STAGE_INTERMEDIATE_STATUSES: frozenset[str] = frozenset({"RUNNING"})
 STAGE_ALL_STATUSES: frozenset[str] = STAGE_TERMINAL_STATUSES | STAGE_INTERMEDIATE_STATUSES
 
-SNAPSHOT_STATUSES: frozenset[str] = frozenset({"STAGED", "COMMITTED", "FAILED"})
+SNAPSHOT_STATUSES: frozenset[str] = frozenset(
+    {"STAGED", "REMOTE_ARTIFACTS_VERIFIED", "REMOTE_COMMITTED", "COMMITTED", "FAILED"}
+)
 
 
 def utcnow() -> datetime:
@@ -36,6 +40,17 @@ def utcnow() -> datetime:
 
 class Base(DeclarativeBase):
     pass
+
+
+class SchemaMigration(Base):
+    """Explicit versioned registry of applied operational database schema migrations."""
+
+    __tablename__ = "schema_migrations"
+
+    migration_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class DatasetVersion(Base):
@@ -170,13 +185,22 @@ class FileManifest(Base):
 class ValidationResult(Base):
     __tablename__ = "validation_results"
     __table_args__ = (
-        UniqueConstraint("sample_pk", "validation_version", name="uq_validation_sample_version"),
+        UniqueConstraint(
+            "sample_pk",
+            "validation_version",
+            "validation_config_hash",
+            name="uq_validation_sample_ver_cfg",
+        ),
     )
 
     validation_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     sample_pk: Mapped[int] = mapped_column(ForeignKey("samples.sample_pk"), nullable=False, index=True)
     run_id: Mapped[Optional[str]] = mapped_column(ForeignKey("pipeline_runs.run_id"), nullable=True)
     validation_version: Mapped[str] = mapped_column(String(32), nullable=False, default="val_v1")
+    validation_config_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=DEFAULT_VALIDATION_CONFIG_HASH
+    )
+    validation_config_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     rgb_present: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     xyz_present: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -227,7 +251,13 @@ class QualityMetric(Base):
     __tablename__ = "quality_metrics"
     __table_args__ = (
         UniqueConstraint(
-            "sample_pk", "preprocessing_version", "config_hash", name="uq_quality_sample_ver"
+            "sample_pk",
+            "preprocessing_version",
+            "config_hash",
+            "quality_extractor_version",
+            "quality_config_hash",
+            "fg_method_version",
+            name="uq_quality_sample_ver_cfg",
         ),
     )
 
@@ -236,6 +266,11 @@ class QualityMetric(Base):
     run_id: Mapped[Optional[str]] = mapped_column(ForeignKey("pipeline_runs.run_id"), nullable=True)
     preprocessing_version: Mapped[str] = mapped_column(String(64), nullable=False)
     config_hash: Mapped[str] = mapped_column(String(32), nullable=False)
+    quality_extractor_version: Mapped[str] = mapped_column(String(32), nullable=False, default="qual_v1")
+    quality_config_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=DEFAULT_QUALITY_CONFIG_HASH
+    )
+    quality_config_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Global RGB metrics
     rgb_brightness_mean: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     rgb_brightness_std: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -264,7 +299,9 @@ class QualityMetric(Base):
     bbox_volume: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     point_density_proxy: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     # Foreground-aware & framing metrics (unsupervised; never uses test GT masks)
-    fg_method_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    fg_method_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="fg_otsu_plane_v1"
+    )
     fg_area_ratio: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     fg_3d_area_ratio: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     fg_rgb_3d_iou: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -304,6 +341,13 @@ class NormalizationArtifact(Base):
     category_name: Mapped[str] = mapped_column(ForeignKey("categories.name"), nullable=False, index=True)
     preprocessing_version: Mapped[str] = mapped_column(String(64), nullable=False)
     config_hash: Mapped[str] = mapped_column(String(32), nullable=False)
+    quality_extractor_version: Mapped[str] = mapped_column(String(32), nullable=False, default="qual_v1")
+    quality_config_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=DEFAULT_QUALITY_CONFIG_HASH
+    )
+    fg_method_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="fg_otsu_plane_v1"
+    )
     norm_version: Mapped[str] = mapped_column(String(32), nullable=False, default="norm_v1")
     train_manifest_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     train_sample_count: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -333,6 +377,13 @@ class MLNormalizedFeature(Base):
     split: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     preprocessing_version: Mapped[str] = mapped_column(String(64), nullable=False)
     config_hash: Mapped[str] = mapped_column(String(32), nullable=False)
+    quality_extractor_version: Mapped[str] = mapped_column(String(32), nullable=False, default="qual_v1")
+    quality_config_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=DEFAULT_QUALITY_CONFIG_HASH
+    )
+    fg_method_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="fg_otsu_plane_v1"
+    )
     norm_version: Mapped[str] = mapped_column(String(32), nullable=False, default="norm_v1")
     train_manifest_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     run_id: Mapped[Optional[str]] = mapped_column(ForeignKey("pipeline_runs.run_id"), nullable=True)
@@ -428,6 +479,16 @@ class GoldSnapshot(Base):
     remote_prefix_uri: Mapped[str] = mapped_column(Text, nullable=False)
     manifest_remote_uri: Mapped[str] = mapped_column(Text, nullable=False)
     manifest_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    contract_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    source_dataset_fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    validation_rules_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    validation_config_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    quality_extractor_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    quality_config_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    fg_method_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    normalization_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    dependency_env_fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provenance_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     telemetry_cutoff_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     run_id: Mapped[Optional[str]] = mapped_column(ForeignKey("pipeline_runs.run_id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -436,6 +497,9 @@ class GoldSnapshot(Base):
 
 class GoldExport(Base):
     __tablename__ = "gold_exports"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "table_name", name="uq_gold_export_snapshot_table"),
+    )
 
     export_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     snapshot_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)

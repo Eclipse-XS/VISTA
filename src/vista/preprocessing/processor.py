@@ -21,7 +21,7 @@ from vista.preprocessing.transforms import (
     xyz_to_depth_and_normals,
 )
 from vista.storage.base import StorageBackend, md5_file, sha256_file
-from vista.storage.paths import validate_workspace_path
+from vista.storage.paths import silver_category_prefix, validate_workspace_path
 from vista.validation.rules import load_xyz_tiff
 
 log = get_logger(__name__)
@@ -89,36 +89,51 @@ def transform_category_to_silver(
     cfg_hash = prep.config_hash
     cfg_json = json.dumps(prep.canonical_dict(), sort_keys=True)
 
-    silver_rel_prefix = validate_workspace_path(
-        f"silver/mvtec_3d_ad/{prep.version}_{cfg_hash}/{category}"
+    silver_rel_prefix = silver_category_prefix(
+        prep.version, cfg_hash, category, dataset_version=cfg.dataset_version
     )
-    silver_local_root = cfg.local_silver_dir / "mvtec_3d_ad" / f"{prep.version}_{cfg_hash}" / category
+    silver_local_root = cfg.local_silver_dir / silver_rel_prefix.removeprefix("silver/")
     silver_local_root.mkdir(parents=True, exist_ok=True)
 
     with db.session() as sess:
         repo = MetadataRepository(sess)
         samples = repo.list_samples_for_category(category, cfg.dataset_version)
         sample_pks = [s.sample_pk for s in samples]
-        val_map = {
-            r.sample_pk: r
-            for r in sess.execute(
-                select(ValidationResult).where(ValidationResult.sample_pk.in_(sample_pks))
-            ).scalars()
-        }
-        existing_silver = {
-            r.sample_pk: r
-            for r in sess.execute(
-                select(SilverArtifact).where(
-                    SilverArtifact.sample_pk.in_(sample_pks),
-                    SilverArtifact.preprocessing_version == prep.version,
-                    SilverArtifact.config_hash == cfg_hash,
-                )
-            ).scalars()
-        }
+        val_map = (
+            {
+                r.sample_pk: r
+                for r in sess.execute(
+                    select(ValidationResult).where(
+                        ValidationResult.sample_pk.in_(sample_pks),
+                        ValidationResult.validation_version == cfg.validation.rules_version,
+                        ValidationResult.validation_config_hash == cfg.validation.config_hash,
+                    )
+                ).scalars()
+            }
+            if sample_pks
+            else {}
+        )
+        existing_silver = (
+            {
+                r.sample_pk: r
+                for r in sess.execute(
+                    select(SilverArtifact).where(
+                        SilverArtifact.sample_pk.in_(sample_pks),
+                        SilverArtifact.preprocessing_version == prep.version,
+                        SilverArtifact.config_hash == cfg_hash,
+                    )
+                ).scalars()
+            }
+            if sample_pks
+            else {}
+        )
         archive_map = {
             a.archive_id: a
             for a in sess.execute(
-                select(BronzeArchive).where(BronzeArchive.category_name == category)
+                select(BronzeArchive).where(
+                    BronzeArchive.category_name == category,
+                    BronzeArchive.dataset_version == cfg.dataset_version,
+                )
             ).scalars()
         }
 

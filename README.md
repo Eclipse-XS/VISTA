@@ -84,13 +84,23 @@ docker compose up -d postgres
 # 6. Run the full end-to-end Prefect pipeline for a single category (with verified safe local cache cleanup)
 .\.venv\Scripts\python.exe -m vista run-category cookie --cleanup-cache
 
-# 7. Independently verify the latest committed Gold snapshot
+# 7. Independently verify or reconcile committed Gold snapshots
 .\.venv\Scripts\python.exe -m vista verify-snapshot
+.\.venv\Scripts\python.exe -m vista reconcile-snapshots --repair-latest
 
-# 8. Manually verify remote Bronze/Silver/Gold and reclaim local cache for an ingested category
+# 8. Create, verify, or restore a transactionally consistent PostgreSQL backup
+.\.venv\Scripts\python.exe -m vista backup-db --keep-last 5
+.\.venv\Scripts\python.exe -m vista verify-backup data\backups\postgres\<backup_id>
+.\.venv\Scripts\python.exe -m vista restore-db data\backups\postgres\<backup_id> --reconcile-snapshots
+
+# 9. Rebuild reproducible EDA analytics for latest or an explicit historical snapshot ID
+.\.venv\Scripts\python.exe -m vista analytics
+.\.venv\Scripts\python.exe -m vista analytics --snapshot-id <snapshot_id>
+
+# 10. Manually verify remote Bronze/Silver/Gold and reclaim local cache for an ingested category
 .\.venv\Scripts\python.exe -m vista cleanup-cache cable_gland --dry-run
 
-# 9. Run mandatory CI tiers locally (lint, hygiene, core, postgres, s3_compat, ml_loader — 0 skips)
+# 11. Run mandatory CI tiers locally (lint, hygiene, core, postgres, s3_compat, ml_loader — 0 skips)
 .\.venv\Scripts\ruff.exe check src tests scripts
 .\.venv\Scripts\python.exe scripts/check_repo_hygiene.py
 .\.venv\Scripts\python.exe -m pytest -m "not live and not postgres and not s3_compat and not ml_loader and not mlflow_server" -v
@@ -98,7 +108,7 @@ $env:VISTA_REQUIRE_POSTGRES="1"; .\.venv\Scripts\python.exe -m pytest -m postgre
 $env:VISTA_REQUIRE_S3_RCLONE="1"; .\.venv\Scripts\python.exe -m pytest -m s3_compat -v
 $env:VISTA_REQUIRE_TORCH="1"; .\.venv\Scripts\python.exe -m pytest -m ml_loader -v
 
-# 10. Optional live Google Drive & Docker MLflow server integration tests
+# 12. Optional live Google Drive & Docker MLflow server integration tests
 .\.venv\Scripts\python.exe -m pytest -m live -v
 # docker compose --profile mlflow up -d; $env:VISTA_REQUIRE_MLFLOW_SERVER="1"; .\.venv\Scripts\python.exe -m pytest -m mlflow_server -v
 ```
@@ -163,12 +173,13 @@ VISTA/
 - Deterministic Bronze-to-Silver depth & surface normal generation with byte-identical SHA-256 checksums, per-split `.tar` shards, and Bronze-to-Silver lineage tracking.
 - Unsupervised global + foreground-aware (`fg_otsu_plane_v1`) RGB & 3D quality extraction separating object-level coverage from dark-table background dropouts without using test GT masks.
 - Leak-free train-only ML normalization (`normalization_artifacts` + `ml_normalized_features`) fitted exclusively on eligible `train` samples and applied frozen to `validation` and `test`.
-- Atomic, content-addressed, immutable Gold snapshots (`gold/mvtec_3d_ad/snapshots/<snapshot_id>/`) with independent manifest/checksum verification, MLflow snapshot registration, and PyTorch-ready `VistaMultimodalDataset` loader.
+- Crash-recoverable, content-addressed, immutable Gold snapshots (`gold/mvtec_3d_ad/snapshots/<snapshot_id>/`, `contracts_v3` backward-compatible with preserved `contracts_v1` & `contracts_v2`) extracted inside PostgreSQL `REPEATABLE READ READ ONLY` transactions with strict `SnapshotExportScope` version isolation, remote-manifest-last publication, idempotent reconciliation (`vista reconcile-snapshots`), MLflow snapshot registration, and PyTorch-ready `VistaMultimodalDataset` loader (including optional `include_xyz=True` organized `float32 (H, W, 3)` geometry under `xyz_v1`).
+- Complete transformation provenance (14 identifiers covering validation rules/config, preprocessing config, quality extractor/config, foreground strategy `fg_otsu_plane_v1`/`fg_otsu_holefill_lcc_v2`, train-only normalization, dataset fingerprint, code & environment) plus explicit `schema_migrations` tracking and verified PostgreSQL custom backups & disaster recovery (`vista backup-db` / `verify-backup` / `restore-db --reconcile-snapshots`).
 - Authoritative PostgreSQL operational telemetry with retry/attempt tracking, non-NULL duration aggregation, and consistency assertions.
-- DuckDB + `dbt` analytical warehouse (`dim_*`, `fct_*`, `mart_*`, including `mart_material_type_comparison`), automated dbt tests, 16 analytical SQL queries, visual foreground segmentation diagnostic panels (`fg_diagnostics_<category>.png`), and reproducible EDA reports/figures.
-- Fail-closed local cache cleanup (`vista cleanup-cache` / `run-category --cleanup-cache`) that independently verifies remote Bronze archives (size + MD5/SHA-256), Silver split shard completeness and checksum integrity, and the category's committed Gold snapshot before reclaiming local disk space; `VistaMultimodalDataset` deterministically recovers RGB, depth, normals, validity masks, and test evaluation masks on demand (or via bounded category hydration) directly from durable Bronze archives and Silver `.tar` shards with SHA-256 and archive-security verification.
-- **Engineering Documentation:** See [docs/engineering/technology-audit.md](docs/engineering/technology-audit.md), [docs/engineering/data-ownership.md](docs/engineering/data-ownership.md), [docs/engineering/data-contracts.md](docs/engineering/data-contracts.md), [docs/engineering/failure-recovery.md](docs/engineering/failure-recovery.md), [docs/engineering/runtime-configuration.md](docs/engineering/runtime-configuration.md), [docs/engineering/verification-matrix.md](docs/engineering/verification-matrix.md), [docs/engineering/limitations.md](docs/engineering/limitations.md), and [analytics/reports/storage_performance.md](analytics/reports/storage_performance.md).
-- GitHub Actions CI with **4 mandatory, zero-skip jobs** (`core`, `postgres` 16 container, `storage-s3-compat` with `rclone`, `ml-loader` with CPU PyTorch `DataLoader(num_workers=0, 2, 4)` + `persistent_workers=True`), installed from reproducible `constraints/` files (`68` CI-enforced tests across the 4 jobs + `1` `@pytest.mark.mlflow_server` live Docker MLflow test + `2` `@pytest.mark.live` Google Drive workspace & recovery tests = `71` total tests).
+- Snapshot-scoped DuckDB + `dbt` analytical warehouse (`dim_*`, `fct_*`, `mart_*`, `contracts_v1`/`v2`/`v3` staging compatibility), separating Domain A (immutable dataset analytics) from Domain B (mutable operational telemetry cutoff), emitting `analytical_run_manifest.json` alongside 16 deterministic SQL queries, visual foreground diagnostic panels, and reproducible EDA reports (`vista analytics --snapshot-id <id>`).
+- Fail-closed local cache cleanup (`vista cleanup-cache` / `run-category --cleanup-cache`) that independently verifies remote Bronze archives (size + MD5/SHA-256), Silver split shard completeness and checksum integrity, and the category's committed Gold snapshot before reclaiming local disk space; `VistaMultimodalDataset` deterministically recovers RGB, optional organized XYZ, depth, normals, validity masks, and test evaluation masks on demand (or via bounded category hydration) directly from durable Bronze archives and Silver `.tar` shards with SHA-256, disk-budget, worker-lease, and archive-security verification.
+- **Engineering Documentation:** See [docs/engineering/technology-audit.md](docs/engineering/technology-audit.md), [docs/engineering/data-ownership.md](docs/engineering/data-ownership.md), [docs/engineering/data-contracts.md](docs/engineering/data-contracts.md), [docs/engineering/failure-recovery.md](docs/engineering/failure-recovery.md), [docs/engineering/architecture-decisions.md](docs/engineering/architecture-decisions.md), [docs/engineering/runtime-configuration.md](docs/engineering/runtime-configuration.md), [docs/engineering/verification-matrix.md](docs/engineering/verification-matrix.md), [docs/engineering/limitations.md](docs/engineering/limitations.md), and [analytics/reports/storage_performance.md](analytics/reports/storage_performance.md).
+- GitHub Actions CI with **4 mandatory, zero-skip jobs** (`core`: 87 tests, `postgres`: 4 tests on `postgres:16-alpine` + `postgresql-client` incl. destructive disaster-recovery drill, `storage-s3-compat`: 1 test with `rclone`, `ml-loader`: 2 tests with CPU PyTorch `DataLoader(num_workers=0, 2, 4)` incl. organized XYZ) installed from reproducible `constraints/` files (**94** CI-enforced tests across the 4 jobs + **1** `@pytest.mark.mlflow_server` live Docker MLflow test + **2** `@pytest.mark.live` Google Drive workspace & recovery+XYZ tests = **97** total tests).
 - **Verified Real-Dataset Coverage (3 of 10 MVTec 3D-AD Categories, `1,169` Total Samples):**
   - `cable_gland` (manufactured): `354` samples (`223` train, `23` val, `108` test; `253` PASS, `101` WARN near-dups, `0` FAIL/QUARANTINE; FG 3D missing `1.61%` vs BG `44.68%`; mean `fg_rgb_3d_iou = 0.843`, min `0.715`).
   - `cookie` (organic): `363` samples (`210` train, `22` val, `131` test; `248` PASS, `115` WARN near-dups, `0` FAIL/QUARANTINE; FG 3D missing `0.09%` vs BG `14.43%`; mean `fg_rgb_3d_iou = 0.907`, min `0.862`).

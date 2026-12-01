@@ -32,8 +32,11 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from vista.contracts.schemas import (
+    XYZ_CONTRACT_VERSION,
     CorruptedCacheError,
     DataContractViolationError,
+    OrganizedXYZMetadata,
+    validate_organized_xyz_contract,
     validate_silver_npz_contract,
     verify_snapshot_directory,
 )
@@ -41,6 +44,7 @@ from vista.quality.normalization import DataLeakageError
 from vista.storage.base import StorageBackend
 from vista.storage.budget import LocalCacheBudgetManager
 from vista.storage.recovery import ArtifactRecoveryManager
+from vista.validation.rules import load_xyz_tiff
 
 ML_FEATURE_COLUMNS: tuple[str, ...] = (
     "norm_fg_rgb_brightness",
@@ -70,6 +74,9 @@ class MultimodalSample:
     defect_type: str | None = None
     is_anomalous_benchmark: bool | None = None
     gt_mask: np.ndarray | None = None
+    # Optional organized XYZ geometry populated ONLY when include_xyz=True
+    xyz: np.ndarray | None = None  # float32 (H, W, 3) in meters, camera sensor frame
+    xyz_metadata: OrganizedXYZMetadata | None = None
 
 
 class VistaMultimodalDataset:
@@ -84,6 +91,7 @@ class VistaMultimodalDataset:
         partition: str,
         category: str | None = None,
         include_benchmark_labels: bool = False,
+        include_xyz: bool = False,
         storage_backend: StorageBackend | None = None,
         verify_checksums: bool = True,
         local_cache_dir: Path | None = None,
@@ -113,6 +121,7 @@ class VistaMultimodalDataset:
         self.partition = partition
         self.category = category
         self.include_benchmark_labels = include_benchmark_labels
+        self.include_xyz = bool(include_xyz)
         self.storage_backend = storage_backend
         self.verify_checksums = verify_checksums
         self.hydrate_mode = hydrate_mode
@@ -155,11 +164,30 @@ class VistaMultimodalDataset:
         ]
         self._records.sort(key=lambda r: r["sample_key"])
 
+        # Backward compatibility for contracts_v1 / contracts_v2 snapshots whose ML partition
+        # tables do not carry `xyz_relpath` / `xyz_sha256` directly: enrich from `samples.parquet`.
+        if self.include_xyz and any(not r.get("xyz_relpath") for r in self._records):
+            samples_pq = self.snapshot_dir / "samples.parquet"
+            if samples_pq.is_file():
+                s_tbl = pq.read_table(
+                    samples_pq, columns=["sample_pk", "xyz_relpath", "xyz_sha256"]
+                )
+                xyz_by_pk = {
+                    int(row["sample_pk"]): (row.get("xyz_relpath"), row.get("xyz_sha256"))
+                    for row in s_tbl.to_pylist()
+                }
+                for rec in self._records:
+                    if not rec.get("xyz_relpath"):
+                        loc = xyz_by_pk.get(int(rec["sample_pk"]))
+                        if loc is not None:
+                            rec["xyz_relpath"] = loc[0]
+                            rec["xyz_sha256"] = loc[1]
+
         if self.storage_backend is not None:
             if self.hydrate_mode == "category":
-                self.hydrate()
+                self.hydrate(include_xyz=self.include_xyz)
             elif prefetch_categories:
-                self.hydrate(categories=tuple(prefetch_categories))
+                self.hydrate(include_xyz=self.include_xyz, categories=tuple(prefetch_categories))
 
     @property
     def snapshot_id(self) -> str:
@@ -171,10 +199,11 @@ class VistaMultimodalDataset:
     def hydrate(
         self,
         *,
-        include_xyz: bool = False,
+        include_xyz: bool | None = None,
         categories: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        """Explicitly hydrate Bronze RGB/GT and Silver shards for this dataset's categories & partition."""
+        """Explicitly hydrate Bronze RGB/GT (and optionally XYZ) and Silver shards for this dataset."""
+        eff_include_xyz = self.include_xyz if include_xyz is None else bool(include_xyz)
         available_cats = sorted({str(r["category_name"]) for r in self._records})
         cats = (
             [c for c in available_cats if c in set(categories)]
@@ -189,7 +218,7 @@ class VistaMultimodalDataset:
                     category=cat,
                     splits=(self.partition,),
                     include_gt=include_gt,
-                    include_xyz=include_xyz,
+                    include_xyz=eff_include_xyz,
                 )
             )
         return summaries
@@ -203,6 +232,7 @@ class VistaMultimodalDataset:
         expected_sha256: str | None,
         archive_relpath: str | None = None,
         include_gt: bool = False,
+        include_xyz: bool = False,
         lease_stack: ExitStack | None = None,
     ) -> Path:
         return self._recovery.restore_bronze_file(
@@ -212,6 +242,7 @@ class VistaMultimodalDataset:
             expected_sha256=expected_sha256,
             explicit_archive_relpath=archive_relpath,
             include_gt=include_gt,
+            include_xyz=include_xyz,
             lease_stack=lease_stack,
         )
 
@@ -246,6 +277,7 @@ class VistaMultimodalDataset:
                 expected_sha256=rec.get("rgb_sha256"),
                 archive_relpath=arch_rel,
                 include_gt=need_gt,
+                include_xyz=self.include_xyz,
                 lease_stack=lease_stack,
             )
             buf = np.fromfile(str(rgb_path), dtype=np.uint8)
@@ -260,6 +292,61 @@ class VistaMultimodalDataset:
                 expected_sha256=rec.get("silver_sha256") if self.verify_checksums else None,
                 expected_hw=(rgb.shape[0], rgb.shape[1]),
             )
+
+            xyz_arr: np.ndarray | None = None
+            xyz_meta: OrganizedXYZMetadata | None = None
+            if self.include_xyz:
+                xyz_rel = rec.get("xyz_relpath")
+                if not xyz_rel:
+                    raise DataContractViolationError(
+                        f"Sample {rec.get('sample_key')!r} has no xyz_relpath in snapshot {self.snapshot_id!r}"
+                    )
+                xyz_path = self._resolve_bronze_file(
+                    category=cat,
+                    split=split,
+                    relpath=str(xyz_rel),
+                    expected_sha256=rec.get("xyz_sha256"),
+                    archive_relpath=arch_rel,
+                    include_gt=need_gt,
+                    include_xyz=True,
+                    lease_stack=lease_stack,
+                )
+                raw_xyz = load_xyz_tiff(xyz_path)
+                if raw_xyz is None:
+                    raise CorruptedCacheError(f"Failed to decode organized XYZ TIFF at {xyz_path}")
+                orig_dtype = str(raw_xyz.dtype)
+                prep_cfg = self._manifest.get("preprocessing_config") or {}
+                prov_block = self._manifest.get("provenance") or {}
+                val_cfg = prov_block.get("validation_config") or {}
+                zero_eps = float(prep_cfg.get("zero_depth_epsilon", 1e-6))
+                max_abs_coord = float(val_cfg.get("max_abs_coordinate", 100.0))
+
+                xyz_arr = validate_organized_xyz_contract(
+                    raw_xyz,
+                    expected_hw=(rgb.shape[0], rgb.shape[1]),
+                    depth=arrays["depth"],
+                    valid_mask=arrays["valid_mask"],
+                    zero_depth_epsilon=zero_eps,
+                    max_abs_coordinate=max_abs_coord,
+                )
+                valid_cnt = int(np.sum(arrays["valid_mask"].astype(bool)))
+                xyz_meta = OrganizedXYZMetadata(
+                    contract_version=XYZ_CONTRACT_VERSION,
+                    source_xyz_relpath=str(xyz_rel),
+                    source_xyz_sha256=str(rec.get("xyz_sha256") or ""),
+                    bronze_archive_relpath=str(arch_rel or ""),
+                    dataset_version=str(rec.get("dataset_version") or self._manifest.get("dataset_version") or ""),
+                    preprocessing_version=str(
+                        rec.get("preprocessing_version") or self._manifest.get("preprocessing_version") or ""
+                    ),
+                    preprocessing_config_hash=str(
+                        rec.get("config_hash") or self._manifest.get("preprocessing_config_hash") or ""
+                    ),
+                    original_dtype=orig_dtype,
+                    shape=(int(xyz_arr.shape[0]), int(xyz_arr.shape[1]), int(xyz_arr.shape[2])),
+                    valid_point_count=valid_cnt,
+                    invalid_point_count=int(arrays["valid_mask"].size - valid_cnt),
+                )
 
             ml_feats = {col: rec.get(col) for col in ML_FEATURE_COLUMNS}
 
@@ -278,6 +365,7 @@ class VistaMultimodalDataset:
                         expected_sha256=rec.get("gt_sha256"),
                         archive_relpath=arch_rel,
                         include_gt=True,
+                        include_xyz=self.include_xyz,
                         lease_stack=lease_stack,
                     )
                     gt_buf = np.fromfile(str(gt_path), dtype=np.uint8)
@@ -303,4 +391,6 @@ class VistaMultimodalDataset:
             defect_type=defect_type,
             is_anomalous_benchmark=is_anom,
             gt_mask=gt_mask,
+            xyz=xyz_arr,
+            xyz_metadata=xyz_meta,
         )

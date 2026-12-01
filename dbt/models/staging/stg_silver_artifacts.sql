@@ -1,3 +1,14 @@
+WITH schema_stub AS (
+    SELECT
+        CAST(NULL AS VARCHAR) AS shard_relpath,
+        CAST(NULL AS VARCHAR) AS shard_member_path
+    WHERE FALSE
+),
+src AS (
+    SELECT * FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/silver_artifacts.parquet')
+    UNION ALL BY NAME
+    SELECT * FROM schema_stub
+)
 SELECT
     artifact_id,
     sample_pk,
@@ -22,4 +33,4 @@ SELECT
     spatial_alignment_verified,
     status AS artifact_status,
     CAST(created_at AS TIMESTAMPTZ) AS created_at
-FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/silver_artifacts.parquet')
+FROM src

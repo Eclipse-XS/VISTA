@@ -1,4 +1,4 @@
--- Grain: 1 row per sample x preprocessing_version x config_hash
+-- Grain: 1 row per sample x preprocessing_version x config_hash x quality_extractor_version x fg_method_version x quality_config_hash
 SELECT
     q.metric_id,
     q.sample_pk,
@@ -7,6 +7,8 @@ SELECT
     s.split,
     q.preprocessing_version,
     q.config_hash,
+    q.quality_extractor_version,
+    q.quality_config_hash,
     q.run_id,
     q.rgb_brightness_mean,
     q.rgb_brightness_std,

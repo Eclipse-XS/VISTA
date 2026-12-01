@@ -1,8 +1,19 @@
+WITH schema_stub AS (
+    SELECT
+        CAST(NULL AS VARCHAR) AS validation_config_hash
+    WHERE FALSE
+),
+src AS (
+    SELECT * FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/validation_results.parquet')
+    UNION ALL BY NAME
+    SELECT * FROM schema_stub
+)
 SELECT
     validation_id,
     sample_pk,
     run_id,
     validation_version,
+    validation_config_hash,
     status AS validation_status,
     rgb_present,
     xyz_present,
@@ -36,4 +47,4 @@ SELECT
     issues_json,
     quarantine_reason,
     CAST(validated_at AS TIMESTAMPTZ) AS validated_at
-FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/validation_results.parquet')
+FROM src
