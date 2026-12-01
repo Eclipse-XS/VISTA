@@ -34,6 +34,7 @@ from vista.metadata.backup import (
     BackupIntegrityError,
     BackupSecurityError,
     DatabaseBackupError,
+    _strip_pg17_session_gucs,
     create_database_backup,
     prune_local_backups,
     reconcile_recovered_platform,
@@ -215,6 +216,13 @@ def test_backup_manifest_hygiene_tamper_detection_and_retention(tmp_path: Path) 
     assert (prune_root / "pg_backup_20261204T000000Z_00000003").is_dir()
     assert (prune_root / "pg_backup_20261205T000000Z_00000004").is_dir()
     assert unrelated.is_dir()
+
+    # 5. Cross-major PG17+ -> PG16 session GUC filter strips only `SET transaction_timeout`
+    sample_sql = "SET statement_timeout = 0;\nSET transaction_timeout = 0;\nCREATE TABLE t (id int);\n"
+    cleaned_sql = _strip_pg17_session_gucs(sample_sql)
+    assert "transaction_timeout" not in cleaned_sql
+    assert "SET statement_timeout = 0;" in cleaned_sql
+    assert "CREATE TABLE t (id int);" in cleaned_sql
 
 
 @pytest.mark.postgres

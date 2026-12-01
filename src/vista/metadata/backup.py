@@ -598,6 +598,30 @@ def verify_database_backup(
     )
 
 
+_PG_MAJOR_RE = re.compile(r"(\d+)(?:\.\d+)?")
+_PG17_UNSUPPORTED_SET_RE = re.compile(r"(?m)^SET transaction_timeout\s*=[^;]*;\s*\r?\n?")
+
+
+def _parse_pg_major(version_str: str) -> int | None:
+    m = _PG_MAJOR_RE.search(version_str)
+    return int(m.group(1)) if m else None
+
+
+def _strip_pg17_session_gucs(sql_script: str) -> str:
+    """Remove PostgreSQL 17+ `SET transaction_timeout` preamble when restoring into PG <=16."""
+    return _PG17_UNSUPPORTED_SET_RE.sub("", sql_script)
+
+
+def _query_target_server_major(target_db_cfg: DatabaseConfig) -> int | None:
+    engine = create_db_engine(target_db_cfg)
+    try:
+        with engine.connect() as conn:
+            ver_num = int(conn.execute(text("SHOW server_version_num")).scalar_one())
+            return ver_num // 10000
+    finally:
+        engine.dispose()
+
+
 def restore_database_backup(
     backup_dir: Path,
     target_db_cfg: DatabaseConfig,
@@ -613,38 +637,97 @@ def restore_database_backup(
     dump_path = backup_dir / str(manifest.get("dump_filename", DUMP_FILENAME))
 
     pg_restore_bin = find_pg_binary("pg_restore")
-    cmd = [
-        pg_restore_bin,
-        "--no-owner",
-        "--no-privileges",
-        "--exit-on-error",
-        "--single-transaction",
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--username",
-        user,
-        "--dbname",
-        database,
-    ]
-    if clean:
-        cmd.extend(["--clean", "--if-exists"])
-    cmd.append(str(dump_path))
+    client_major = _parse_pg_major(_run_pg_version(pg_restore_bin))
+    target_major = _query_target_server_major(target_db_cfg)
 
     t0 = time.monotonic()
-    res = subprocess.run(
-        cmd,
-        env=_pg_subprocess_env(password),
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-    )
-    if res.returncode != 0:
-        raise DatabaseBackupError(
-            f"pg_restore failed into {host}:{port}/{database} "
-            f"(exit={res.returncode}): {(res.stderr or res.stdout).strip()}"
+    if client_major is not None and target_major is not None and client_major >= 17 and target_major < 17:
+        # Cross-major compatibility: PG 17+ pg_dump/pg_restore emits `SET transaction_timeout = 0;`
+        # which PG <=16 rejects. Render SQL from the verified custom archive, strip only that GUC,
+        # and replay atomically through `psql --set ON_ERROR_STOP=1 --single-transaction`.
+        render_cmd = [
+            pg_restore_bin,
+            "--no-owner",
+            "--no-privileges",
+            "--file=-",
+        ]
+        if clean:
+            render_cmd.extend(["--clean", "--if-exists"])
+        render_cmd.append(str(dump_path))
+        rendered = subprocess.run(
+            render_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
         )
+        if rendered.returncode != 0:
+            raise DatabaseBackupError(
+                f"pg_restore SQL rendering failed for {dump_path} "
+                f"(exit={rendered.returncode}): {(rendered.stderr or rendered.stdout).strip()}"
+            )
+        sql_compat = _strip_pg17_session_gucs(rendered.stdout)
+        psql_bin = find_pg_binary("psql")
+        psql_cmd = [
+            psql_bin,
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--single-transaction",
+            "--no-psqlrc",
+            "--quiet",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--username",
+            user,
+            "--dbname",
+            database,
+        ]
+        res = subprocess.run(
+            psql_cmd,
+            input=sql_compat,
+            env=_pg_subprocess_env(password),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+        if res.returncode != 0:
+            raise DatabaseBackupError(
+                f"psql cross-version restore failed into {host}:{port}/{database} "
+                f"(exit={res.returncode}): {(res.stderr or res.stdout).strip()}"
+            )
+    else:
+        cmd = [
+            pg_restore_bin,
+            "--no-owner",
+            "--no-privileges",
+            "--exit-on-error",
+            "--single-transaction",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--username",
+            user,
+            "--dbname",
+            database,
+        ]
+        if clean:
+            cmd.extend(["--clean", "--if-exists"])
+        cmd.append(str(dump_path))
+
+        res = subprocess.run(
+            cmd,
+            env=_pg_subprocess_env(password),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+        if res.returncode != 0:
+            raise DatabaseBackupError(
+                f"pg_restore failed into {host}:{port}/{database} "
+                f"(exit={res.returncode}): {(res.stderr or res.stdout).strip()}"
+            )
     duration_seconds = round(time.monotonic() - t0, 3)
 
     engine = create_db_engine(target_db_cfg)
