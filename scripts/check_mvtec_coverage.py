@@ -507,7 +507,24 @@ def _cold_load(
             keep_downloaded_archives=True,
             hydrate_mode="sample",
         )
+        manifest = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
+        shards = {
+            shard["split"]: shard
+            for shard in manifest.get("silver_shards", [])
+            if shard["category_name"] == name
+        }
+        verified_shards = {}
+
+        def check_shard(split: str) -> None:
+            shard = shards[split]
+            path = shard["relative_path"]
+            local = root / "cache" / "shards" / path.removeprefix("silver/")
+            if local.stat().st_size != shard["size_bytes"] or sha256_file(local) != shard["sha256"]:
+                raise ValueError(f"Restored shard failed independent SHA-256 verification: {path}")
+            verified_shards[path] = shard["sha256"]
+
         train = VistaMultimodalDataset(partition="train", include_xyz=True, **kwargs)[0]
+        check_shard("train")
         rgb_only = VistaMultimodalDataset(partition="train", include_xyz=False, **kwargs)[0]
         if (
             train.sample_key != rgb_only.sample_key
@@ -526,7 +543,9 @@ def _cold_load(
         test = VistaMultimodalDataset(partition="test", include_benchmark_labels=True, **kwargs)[
             selected
         ]
+        check_shard("test")
         validation = VistaMultimodalDataset(partition="validation", **kwargs)[0]
+        check_shard("validation")
         geometry = {
             sample.partition: validate_silver_geometry_consistency(
                 depth=sample.depth,
@@ -541,16 +560,6 @@ def _cold_load(
             test.gt_mask is None or test.gt_mask.shape != test.depth.shape
         ):
             raise ValueError("Evaluation mask failed cold-cache recovery")
-        manifest = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
-        verified_shards = {}
-        for shard in manifest.get("silver_shards", []):
-            if shard["category_name"] != name:
-                continue
-            path = shard["relative_path"]
-            local = root / "cache" / "shards" / path.removeprefix("silver/")
-            if local.stat().st_size != shard["size_bytes"] or sha256_file(local) != shard["sha256"]:
-                raise ValueError(f"Restored shard failed independent SHA-256 verification: {path}")
-            verified_shards[path] = shard["sha256"]
         return {
             "training_sample": train.sample_key,
             "evaluation_sample": test.sample_key,

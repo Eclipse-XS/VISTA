@@ -423,6 +423,39 @@ def test_organized_xyz_disk_budget_enforcement(tmp_path: Path) -> None:
         )
 
 
+def test_sample_recovery_reserves_only_the_selected_silver_member(tmp_path: Path) -> None:
+    _cfg, storage, snap, expected_xyz = _setup_xyz_snapshot(tmp_path, h=128, w=128, n_train=4)
+    manifest = json.loads((snap.local_snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
+    train = sorted(
+        pq.read_table(
+            snap.local_snapshot_dir / "training_ready_samples.parquet", filters=[("partition", "=", "train")]
+        ).to_pylist(),
+        key=lambda item: item["sample_key"],
+    )[0]
+    source = pq.read_table(
+        snap.local_snapshot_dir / "samples.parquet", filters=[("sample_pk", "=", train["sample_pk"])]
+    ).to_pylist()[0]
+    archive = manifest["source_archives"][0]
+    shard = next(entry for entry in manifest["silver_shards"] if entry["split"] == "train")
+    with tarfile.open(storage.root_dir / shard["relative_path"]) as tar:
+        member_bytes = tar.getmember(train["silver_member_path"]).size
+    size_limit = (
+        archive["size_bytes"] + shard["size_bytes"] + source["rgb_size_bytes"]
+        + source["xyz_size_bytes"] + member_bytes
+    )
+    cold = tmp_path / "tight_sample"
+    dataset = VistaMultimodalDataset(
+        snapshot_dir=snap.local_snapshot_dir, local_bronze_root=cold / "bronze",
+        local_silver_root=cold / "silver", local_cache_dir=cold / "cache",
+        partition="train", include_xyz=True, storage_backend=storage, hydrate_mode="sample",
+        keep_downloaded_archives=True, max_cache_gb=size_limit / 1024**3,
+    )
+    item = dataset[0]
+    assert item.sample_key == train["sample_key"]
+    np.testing.assert_array_equal(item.xyz, expected_xyz[item.sample_key])
+    assert dataset._recovery.budget_manager.current_cache_bytes() <= size_limit
+
+
 def test_organized_xyz_multiprocess_processpool_recovery(tmp_path: Path) -> None:
     """Concurrent multi-process cold-cache XYZ recovery stays lock-safe and deterministic."""
     _cfg, storage, snap, _expected_xyz = _setup_xyz_snapshot(tmp_path, n_train=6)

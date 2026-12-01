@@ -227,6 +227,7 @@ class IndexedTarShard:
         target_rel: str,
         *,
         expected_sha256: str | None = None,
+        budget: LocalCacheBudgetManager | None = None,
     ) -> Path:
         norm = validate_archive_member_path(member_path)
         member = self._index.get(norm)
@@ -236,8 +237,15 @@ class IndexedTarShard:
                 operation="extract_member",
                 path=norm,
             )
-        with tarfile.open(self.shard_path, mode="r:") as tf:
-            return safe_extract_tar_member(
+        reservation = (
+            budget.reserve_space(
+                member.size, label=f"extract_silver:{norm}",
+                protected_paths={self.shard_path, dest_root / target_rel},
+            )
+            if budget is not None else nullcontext()
+        )
+        with reservation as reserved, tarfile.open(self.shard_path, mode="r:") as tf:
+            path = safe_extract_tar_member(
                 tf,
                 member,
                 dest_root,
@@ -245,6 +253,9 @@ class IndexedTarShard:
                 expected_sha256=expected_sha256,
                 max_member_bytes=self.max_member_bytes,
             )
+            if reserved is not None:
+                reserved.reconcile(path.stat().st_size)
+            return path
 
     def extract_all(
         self, dest_root: Path, *, max_total_bytes: int = MAX_TOTAL_EXTRACT_BYTES
@@ -487,6 +498,8 @@ class ArtifactRecoveryManager:
         shard_rel: str,
         expected_shard_sha256: str | None,
         expected_size_bytes: int | None = None,
+        *,
+        include_extraction_headroom: bool = True,
     ) -> IndexedTarShard:
         if shard_rel in self._open_shards and self._open_shards[shard_rel].shard_path.is_file():
             return self._open_shards[shard_rel]
@@ -497,7 +510,7 @@ class ArtifactRecoveryManager:
             local_shard,
             expected_sha256=expected_shard_sha256,
             expected_size_bytes=expected_size_bytes,
-            include_extraction_headroom=True,
+            include_extraction_headroom=include_extraction_headroom,
         )
         indexed = IndexedTarShard(
             verified_shard,
@@ -544,7 +557,9 @@ class ArtifactRecoveryManager:
             explicit_shard_relpath=explicit_shard_relpath,
             explicit_member_path=explicit_member_path,
         )
-        indexed = self._get_indexed_shard(shard_rel, shard_sha, shard_sz)
+        indexed = self._get_indexed_shard(
+            shard_rel, shard_sha, shard_sz, include_extraction_headroom=hydrate_full_split,
+        )
 
         split_root = local_npz.parents[len(PurePosixPath(member_rel).parts) - 1]
         lease_ctx = (
@@ -590,6 +605,7 @@ class ArtifactRecoveryManager:
                         split_root,
                         member_rel,
                         expected_sha256=expected_member_sha256 if self.verify_checksums else None,
+                        budget=self.budget_manager,
                     )
                 if self.budget_manager is not None:
                     self.budget_manager.record_artifact(
