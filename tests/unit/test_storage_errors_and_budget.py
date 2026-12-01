@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -34,6 +35,7 @@ from vista.storage import (
     StorageTransientError,
     classify_rclone_failure,
 )
+from vista.storage.base import RemoteObjectInfo
 from vista.storage.recovery import safe_extract_tar_member
 
 
@@ -52,6 +54,51 @@ def _make_rclone_backend(tmp_path: Path, max_retries: int = 3) -> RcloneStorageB
     backend = RcloneStorageBackend(cfg, command_timeout_s=10.0)
     backend._use_wsl = False
     return backend
+
+
+def test_drive_download_recovers_file_from_parent_listing(tmp_path: Path) -> None:
+    backend = _make_rclone_backend(tmp_path)
+    filename = "validation.tar"
+    parent = "silver/mvtec_3d_ad/silver_v1/dowel/shards"
+    remote = f"{parent}/{filename}"
+    payload = b"verified shard"
+    info = RemoteObjectInfo(remote, len(payload), False, md5=hashlib.md5(payload).hexdigest())
+
+    def serve(args, **kwargs):
+        assert kwargs["target_path"] == remote
+        if args[0] == "copyto":
+            raise StorageNotFoundError("error reading source root directory: directory not found")
+        assert args[:2] == ["copy", f"gdrive:{parent}"]
+        assert args[3] == "--files-from-raw"
+        assert Path(args[4]).read_text(encoding="utf-8") == f"{filename}\n"
+        output = Path(args[2])
+        output.mkdir()
+        (output / filename).write_bytes(payload)
+
+    with patch.object(backend, "stat", return_value=info), patch.object(backend, "_run_rclone", side_effect=serve):
+        restored = backend.download_file(remote, tmp_path / "restored.tar")
+    assert restored.read_bytes() == payload
+
+
+def test_drive_parent_scoped_read_respects_byte_limit(tmp_path: Path) -> None:
+    backend = _make_rclone_backend(tmp_path)
+    parent, filename = "bronze/mvtec_3d_ad/cookie/manifests", "manifest.json"
+    path = f"{parent}/{filename}"
+
+    def serve(args, **kwargs):
+        assert kwargs == {"text": False, "target_path": path}
+        if args[1] == f"gdrive:{path}":
+            raise StorageNotFoundError("directory not found")
+        assert args[:3] == ["cat", f"gdrive:{parent}", "--files-from-raw"]
+        assert Path(args[3]).read_bytes() == b"manifest.json\n"
+        assert args[4:] == ["--count", "5"]
+        return subprocess.CompletedProcess(args, 0, b"12345", b"")
+
+    with (
+        patch.object(backend, "stat", return_value=RemoteObjectInfo(path, 10, False)),
+        patch.object(backend, "_run_rclone", side_effect=serve),
+    ):
+        assert backend.read_bytes(path, max_bytes=5) == b"12345"
 
 
 def test_rclone_error_classification_and_stat_never_masks_auth_or_api_errors(tmp_path: Path) -> None:

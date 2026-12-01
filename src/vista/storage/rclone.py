@@ -19,6 +19,7 @@ Safety & error-semantics guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from vista.config import StorageConfig
 from vista.logging import get_logger
@@ -43,6 +45,7 @@ from vista.storage.base import (
     StorageTimeoutError,
     StorageTransientError,
     atomic_temp_path,
+    md5_file,
 )
 from vista.storage.paths import is_bronze_path, validate_workspace_path
 
@@ -548,22 +551,38 @@ class RcloneStorageBackend(StorageBackend):
             try:
                 self._run_rclone(copy_args, target_path=normalized)
             except StorageNotFoundError as exc:
-                # Google Drive API can transiently miss deeply-nested parent folder lookups on
-                # `copyto` ("error reading source root directory: directory not found") under burst
-                # load even when the file exists. Confirm via stat() before failing closed.
-                if self.config.backend == "gdrive" and "error reading source root directory" in str(exc).lower():
-                    time.sleep(2.0)
-                    if self.stat(normalized) is not None:
-                        log.warning(
-                            "gdrive_transient_path_lookup_retry",
-                            path=normalized,
-                            error=str(exc),
-                        )
-                        self._run_rclone(copy_args, target_path=normalized)
-                    else:
-                        raise
-                else:
+                parent, _, filename = normalized.rpartition("/")
+                if (
+                    self.config.backend != "gdrive" or not parent
+                    or "error reading source root directory" not in str(exc).lower()
+                ):
                     raise
+                info = self.stat(normalized)
+                if info is None or info.is_dir:
+                    raise
+                # Drive can misresolve a file as an absent directory. Address the parent
+                # and filter to a single exact basename before verifying the downloaded bytes.
+                log.warning("gdrive_parent_scoped_download", path=normalized)
+                with TemporaryDirectory(prefix=".vista-copy-", dir=local_dest.parent) as temp:
+                    root = Path(temp)
+                    selector = root / "include.txt"
+                    selector.write_bytes(f"{filename}\n".encode("utf-8"))
+                    target = root / "download"
+                    self._run_rclone(
+                        ["copy", self._remote_spec(parent), self._local_arg(target),
+                         "--files-from-raw", self._local_arg(selector)],
+                        target_path=normalized,
+                    )
+                    file = target / filename
+                    if (
+                        not file.is_file() or file.stat().st_size != info.size_bytes
+                        or (info.md5 and md5_file(file) != info.md5)
+                    ):
+                        raise StorageIntegrityError(
+                            f"Parent-scoped download failed integrity verification: {normalized}",
+                            operation="download_file", path=normalized,
+                        )
+                    file.replace(part_path)
             part_path.replace(local_dest)
             return local_dest
         finally:
@@ -573,10 +592,34 @@ class RcloneStorageBackend(StorageBackend):
     def read_bytes(self, subpath: str, max_bytes: int | None = None) -> bytes:
         normalized = validate_workspace_path(subpath)
         args = ["cat", self._remote_spec(normalized)]
-        if max_bytes is not None:
-            args.extend(["--count", str(max_bytes)])
-        proc = self._run_rclone(args, text=False, target_path=normalized)
-        return proc.stdout
+        count_args = ["--count", str(max_bytes)] if max_bytes is not None else []
+        try:
+            return self._run_rclone(args + count_args, text=False, target_path=normalized).stdout
+        except StorageNotFoundError:
+            parent, _, filename = normalized.rpartition("/")
+            if self.config.backend != "gdrive" or not parent:
+                raise
+            info = self.stat(normalized)
+            if info is None or info.is_dir:
+                raise
+            self.config.local_cache_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".vista-cat-", dir=self.config.local_cache_dir) as temp:
+                selector = Path(temp) / "include.txt"
+                selector.write_bytes(f"{filename}\n".encode("utf-8"))
+                content = self._run_rclone(
+                    ["cat", self._remote_spec(parent), "--files-from-raw", self._local_arg(selector)]
+                    + count_args,
+                    text=False, target_path=normalized,
+                ).stdout
+            expected = info.size_bytes if max_bytes is None else min(max_bytes, info.size_bytes)
+            if len(content) != expected or (
+                expected == info.size_bytes and info.md5 and hashlib.md5(content).hexdigest() != info.md5
+            ):
+                raise StorageIntegrityError(
+                    f"Parent-scoped read failed integrity verification: {normalized}",
+                    operation="read_bytes", path=normalized,
+                )
+            return content
 
     def upload_directory(
         self, local_dir: Path, dest_subpath: str, *, overwrite: bool = False

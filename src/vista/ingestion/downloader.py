@@ -70,7 +70,6 @@ def download_resumable(
                 skipped_existing=True,
             )
 
-    resumed_from = 0
     last_exc: Exception | None = None
     tls = ssl.create_default_context()
     if expected_etag:
@@ -91,13 +90,11 @@ def download_resumable(
             expected_size_bytes, False,
         )
 
+    resumed_from = part_path.stat().st_size if part_path.is_file() else 0
     attempt = 0
     while attempt < max_retries:
         attempt += 1
         existing_part_size = part_path.stat().st_size if part_path.is_file() else 0
-        if existing_part_size > 0 and resumed_from == 0:
-            resumed_from = existing_part_size
-
         headers = {"User-Agent": "VISTA-DE/0.1", "Accept-Encoding": "identity"}
         mode = "wb"
         range_end = None
@@ -115,6 +112,7 @@ def download_resumable(
                 with client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code == 416 and existing_part_size:
                         part_path.unlink(missing_ok=True)
+                        resumed_from = 0
                         continue
 
                     resp.raise_for_status()
@@ -134,6 +132,7 @@ def download_resumable(
                     elif resp.status_code == 200:
                         mode = "wb"
                         existing_part_size = 0
+                        resumed_from = 0
                         length = resp.headers.get("content-length", "")
                         size = int(length) if length.isdecimal() else expected_size_bytes
                         response_end = size

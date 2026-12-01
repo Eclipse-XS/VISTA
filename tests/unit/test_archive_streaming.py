@@ -74,11 +74,12 @@ def test_archive_stream_rejects_links(tmp_path: Path) -> None:
         stage_archive(archive, "bagel", tmp_path / "root", budget)
 
 
-def test_range_download_resumes_and_requires_exact_offsets(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("offset", (0, 8))
+def test_range_download_resumes_and_requires_exact_offsets(tmp_path: Path, monkeypatch, offset: int) -> None:
     archive_bytes = b"\xfd7zXZ\x00the remaining archive bytes"
     target = tmp_path / "bagel.tar.xz"
     part = target.with_suffix(".xz.part")
-    part.write_bytes(archive_bytes[:8])
+    part.write_bytes(archive_bytes[:offset])
     part.with_suffix(".part.json").write_text(
         json.dumps(
             {
@@ -115,6 +116,6 @@ def test_range_download_resumes_and_requires_exact_offsets(tmp_path: Path, monke
         expected_etag='"version"',
         range_size_bytes=8,
     )
-    assert result.resumed_from_bytes == 8
+    assert result.resumed_from_bytes == offset
     assert target.read_bytes() == archive_bytes
-    assert ranges[0] == (8, 15) and ranges[-1][-1] == len(archive_bytes) - 1
+    assert ranges[0] == (offset, offset + 7) and ranges[-1][-1] == len(archive_bytes) - 1
