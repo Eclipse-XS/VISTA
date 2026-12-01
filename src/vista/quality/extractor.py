@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import select
 
 from vista.config import VistaConfig
+from vista.ingestion.archive import samples_with_xyz
 from vista.logging import get_logger
 from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.models import Sample, ValidationResult
@@ -21,6 +22,7 @@ from vista.quality.normalization import (
     fit_train_only_normalizer,
     transform_sample_with_frozen_normalizer,
 )
+from vista.storage.budget import LocalCacheBudgetManager
 from vista.validation.rules import load_rgb_image, load_xyz_tiff
 
 log = get_logger(__name__)
@@ -51,6 +53,8 @@ def extract_category_quality(
     category: str,
     category_root: Path,
     run_id: str,
+    stream_archive: Path | None = None,
+    budget: LocalCacheBudgetManager | None = None,
 ) -> QualityExtractionSummary:
     """Extract raw global & foreground-aware quality metrics, descriptive EDA flags,
     and leak-free train-only ML normalization parameters + normalized features.
@@ -86,9 +90,12 @@ def extract_category_quality(
     scored: list[tuple[Sample, SampleQualityStats]] = []
     skipped = 0
 
-    for s in samples:
+    for s in samples_with_xyz(samples, category_root, stream_archive, budget):
         vr = val_rows.get(s.sample_pk)
-        if vr is not None and (not vr.rgb_decoded or not vr.xyz_decoded):
+        if vr is not None and (
+            not vr.rgb_decoded or not vr.xyz_decoded or not vr.spatial_aligned
+            or vr.xyz_channels != cfg.validation.expected_xyz_channels
+        ):
             skipped += 1
             continue
         if not s.rgb_relpath or not s.xyz_relpath:
@@ -108,6 +115,9 @@ def extract_category_quality(
             max_abs_coordinate=cfg.validation.max_abs_coordinate,
         )
         scored.append((s, stats))
+
+    priority = {s.sample_pk: i for i, s in enumerate(samples)}
+    scored.sort(key=lambda record: priority[record[0].sample_pk])
 
     # 1. Descriptive EDA-only within-split robust z-scores (strictly descriptive, NOT ML features)
     by_split: dict[str, list[tuple[Sample, SampleQualityStats]]] = defaultdict(list)

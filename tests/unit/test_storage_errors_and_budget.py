@@ -65,6 +65,13 @@ def test_rclone_error_classification_and_stat_never_masks_auth_or_api_errors(tmp
     assert isinstance(classify_rclone_failure(5, "503 Service Unavailable", verb="copyto"), StorageTransientError)
     assert isinstance(classify_rclone_failure(1, "corrupted on transfer: md5 differ", verb="copyto"), StorageIntegrityError)
     assert isinstance(classify_rclone_failure(1, "didn't find section in config file", verb="lsjson"), StorageConfigurationError)
+    assert isinstance(
+        classify_rclone_failure(
+            1, "Failed to create file system: Google API Error 403: Quota exceeded for metric Queries",
+            verb="lsjson",
+        ),
+        StorageRateLimitError,
+    )
     # Arbitrary unknown nonzero code MUST NOT be classified as NOT_FOUND
     unknown = classify_rclone_failure(99, "unexpected opaque crash", verb="lsjson")
     assert not isinstance(unknown, StorageNotFoundError)

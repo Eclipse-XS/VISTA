@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from prefect import flow, task
@@ -53,6 +55,8 @@ from vista.storage import (
     build_storage_backend,
     cleanup_verified_category_cache,
 )
+from vista.storage.base import interprocess_file_lock, md5_file, sha256_file
+from vista.storage.paths import bronze_archive_path
 from vista.validation.validator import validate_category
 
 log = get_logger(__name__)
@@ -64,14 +68,17 @@ def _classify_failure_category(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _current_cache_bytes(cfg: VistaConfig) -> int:
-    mgr = LocalCacheBudgetManager(
+def _cache_budget(cfg: VistaConfig) -> LocalCacheBudgetManager:
+    return LocalCacheBudgetManager(
         state_dir=cfg.storage.local_cache_dir,
         managed_roots=(cfg.storage.local_cache_dir, cfg.local_bronze_dir, cfg.local_silver_dir),
         max_cache_bytes=int(cfg.max_local_cache_gb * (1024**3)),
         min_free_disk_bytes=int(cfg.min_free_disk_gb * (1024**3)),
     )
-    return mgr.current_cache_bytes()
+
+
+def _current_cache_bytes(cfg: VistaConfig) -> int:
+    return _cache_budget(cfg).current_cache_bytes()
 
 
 def _execute_stage(
@@ -200,6 +207,7 @@ def ingest_task(
     run_id: str,
     local_archive_override: Path | None = None,
     upload_to_remote: bool = True,
+    stream_root: str | None = None,
 ) -> dict[str, Any]:
     def _run(_stage_id: int):
         summary = ingest_category_to_bronze(
@@ -210,9 +218,12 @@ def ingest_task(
             run_id=run_id,
             local_archive_override=local_archive_override,
             upload_archive_to_remote=upload_to_remote,
+            stream_root=Path(stream_root) if stream_root else None,
         )
         d = asdict(summary)
         d["extracted_dir"] = str(summary.extracted_dir)
+        if summary.stream_archive is not None:
+            d["stream_archive"] = str(summary.stream_archive)
         return d, summary.samples_discovered, 0, {
             "archive_sha256": summary.archive_sha256,
             "samples_discovered": summary.samples_discovered,
@@ -230,6 +241,7 @@ def validate_task(
     category: str,
     category_root: str,
     run_id: str,
+    stream_archive: str | None = None,
 ) -> dict[str, Any]:
     def _run(_stage_id: int):
         summary = validate_category(
@@ -239,6 +251,8 @@ def validate_task(
             category=category,
             category_root=Path(category_root),
             run_id=run_id,
+            stream_archive=Path(stream_archive) if stream_archive else None,
+            budget=_cache_budget(cfg) if stream_archive else None,
         )
         d = asdict(summary)
         return d, summary.total_samples, summary.failed + summary.quarantined, d
@@ -255,6 +269,7 @@ def transform_task(
     category_root: str,
     run_id: str,
     upload_to_remote: bool = True,
+    stream_archive: str | None = None,
 ) -> dict[str, Any]:
     def _run(_stage_id: int):
         summary = transform_category_to_silver(
@@ -265,6 +280,8 @@ def transform_task(
             category_root=Path(category_root),
             run_id=run_id,
             upload_to_remote=upload_to_remote,
+            stream_archive=Path(stream_archive) if stream_archive else None,
+            budget=_cache_budget(cfg) if stream_archive else None,
         )
         d = asdict(summary)
         processed = summary.samples_transformed + summary.samples_resumed_skipped
@@ -280,6 +297,7 @@ def quality_metrics_task(
     category: str,
     category_root: str,
     run_id: str,
+    stream_archive: str | None = None,
 ) -> dict[str, Any]:
     def _run(_stage_id: int):
         summary = extract_category_quality(
@@ -288,11 +306,32 @@ def quality_metrics_task(
             category=category,
             category_root=Path(category_root),
             run_id=run_id,
+            stream_archive=Path(stream_archive) if stream_archive else None,
+            budget=_cache_budget(cfg) if stream_archive else None,
         )
         d = asdict(summary)
         return d, summary.samples_scored, summary.samples_skipped, d
 
     return _execute_stage(cfg, db, run_id, "quality_metrics", category, _run)
+
+
+@task(name="vista-foreground-diagnostics", retries=0, timeout_seconds=900, cache_policy=NO_CACHE)
+def foreground_diagnostics_task(
+    cfg: VistaConfig, db: DatabaseSessionManager, category: str, category_root: str,
+    stream_archive: str, run_id: str,
+) -> dict[str, Any]:
+    def _run(_stage_id: int):
+        output = (
+            cfg.storage.local_data_dir / "warehouse" / "foreground"
+            / cfg.dataset_version / cfg.quality.config_hash / run_id / f"{category}.png"
+        )
+        report = generate_foreground_visual_diagnostics(
+            cfg=cfg, db=db, category=category, category_root=Path(category_root),
+            output_path=output, stream_archive=Path(stream_archive), budget=_cache_budget(cfg),
+        )
+        return report, len(report["cases"]), 0, {"figure": str(output) if report["figure"] else None}
+
+    return _execute_stage(cfg, db, run_id, "foreground_diagnostics", category, _run)
 
 
 @task(name="vista-publish-gold", retries=2, retry_delay_seconds=[5, 15], timeout_seconds=900, cache_policy=NO_CACHE)
@@ -418,9 +457,18 @@ def run_category_pipeline(
     upload_to_remote: bool = True,
     run_analytics: bool = True,
     cleanup_cache_after_commit: bool = False,
+    bounded: bool = False,
+    defer_gold: bool = False,
 ) -> dict[str, Any]:
     """Execute the full dependent Medallion & analytics pipeline for one MVTec 3D-AD category."""
     cfg = cfg or VistaConfig.load()
+    get_category_spec(cfg, category)
+    if bounded and not upload_to_remote:
+        raise ValueError("Bounded processing requires durable Bronze and Silver publication")
+    if defer_gold and run_analytics:
+        raise ValueError("Analytics requires a committed snapshot")
+    if defer_gold and cleanup_cache_after_commit and not bounded:
+        raise ValueError("Pre-Gold cleanup is available for bounded staging only")
     storage = storage or build_storage_backend(cfg.storage)
     if db is None:
         engine = create_db_engine(cfg.database)
@@ -439,81 +487,114 @@ def run_category_pipeline(
                 "preprocessing": cfg.preprocessing.canonical_dict(),
                 "config_hash": cfg.preprocessing.config_hash,
                 "upload_to_remote": upload_to_remote,
+                "bounded": bounded,
+                "defer_gold": defer_gold,
                 "mlflow_mode": cfg.mlflow_mode,
             },
             run_id=run_id,
         )
 
-    try:
-        disc = discover_task(
-            cfg, storage, db, category, run_id, local_archive_override=local_archive_override
-        )
-        ing = ingest_task(
-            cfg,
-            storage,
-            db,
-            category,
-            run_id,
-            local_archive_override=local_archive_override,
-            upload_to_remote=upload_to_remote,
-        )
-        cat_root = ing["extracted_dir"]
-        val = validate_task(cfg, storage, db, category, cat_root, run_id)
-        tr = transform_task(
-            cfg, storage, db, category, cat_root, run_id, upload_to_remote=upload_to_remote
-        )
-        qm = quality_metrics_task(cfg, db, category, cat_root, run_id)
-        gold, snapshot_obj = publish_gold_task(
-            cfg, storage, db, category, run_id, upload_to_remote=upload_to_remote
-        )
-        mlflow_res = mlflow_log_task(cfg, db, category, run_id, snapshot_obj)
-        gold["mlflow_run_id"] = mlflow_res.get("mlflow_run_id")
-
-        ana = (
-            analytics_task(
+    with ExitStack() as resources:
+        try:
+            stream_root = None
+            if bounded:
+                cfg.storage.local_cache_dir.mkdir(parents=True, exist_ok=True)
+                resources.enter_context(interprocess_file_lock(cfg.storage.local_cache_dir / ".category-processing.lock"))
+                stream_root = resources.enter_context(TemporaryDirectory(
+                    prefix=f"vista-{category}-", dir=cfg.storage.local_cache_dir,
+                ))
+            disc = discover_task(
+                cfg, storage, db, category, run_id, local_archive_override=local_archive_override
+            )
+            ing = ingest_task(
                 cfg,
+                storage,
                 db,
                 category,
                 run_id,
-                snapshot_dir=gold["local_snapshot_dir"],
-                category_root=cat_root,
+                local_archive_override=local_archive_override,
+                upload_to_remote=upload_to_remote,
+                stream_root=stream_root,
             )
-            if run_analytics
-            else None
-        )
-
-        cleanup_res = None
-        if cleanup_cache_after_commit and upload_to_remote:
-            cleanup_summary = cleanup_verified_category_cache(
-                cfg=cfg,
-                storage=storage,
-                db=db,
-                category=category,
-                dry_run=False,
+            cat_root = ing["extracted_dir"]
+            archive = ing.get("stream_archive")
+            val = validate_task(cfg, storage, db, category, cat_root, run_id, stream_archive=archive)
+            tr = transform_task(
+                cfg, storage, db, category, cat_root, run_id, upload_to_remote=upload_to_remote,
+                stream_archive=archive,
             )
-            cleanup_res = asdict(cleanup_summary)
-
-        with db.session() as sess:
-            MetadataRepository(sess).finish_pipeline_run(run_id, "SUCCEEDED")
-
-        return {
-            "run_id": run_id,
-            "status": "SUCCEEDED",
-            "discover": disc,
-            "ingest": ing,
-            "validate": val,
-            "transform": tr,
-            "quality_metrics": qm,
-            "publish_gold": gold,
-            "mlflow_log": mlflow_res,
-            "analytics": ana,
-            "cache_cleanup": cleanup_res,
-        }
-    except Exception as exc:
-        with db.session() as sess:
-            MetadataRepository(sess).finish_pipeline_run(
-                run_id,
-                "FAILED",
-                error_message=f"[{_classify_failure_category(exc)}] {exc}",
+            qm = quality_metrics_task(cfg, db, category, cat_root, run_id, stream_archive=archive)
+            diagnostics = (
+                foreground_diagnostics_task(cfg, db, category, cat_root, archive, run_id) if archive else None
             )
-        raise
+            gold = mlflow_res = None
+            if not defer_gold:
+                gold, snapshot_obj = publish_gold_task(
+                    cfg, storage, db, category, run_id, upload_to_remote=upload_to_remote
+                )
+                mlflow_res = mlflow_log_task(cfg, db, category, run_id, snapshot_obj)
+                gold["mlflow_run_id"] = mlflow_res.get("mlflow_run_id")
+
+            ana = (
+                analytics_task(
+                    cfg,
+                    db,
+                    category,
+                    run_id,
+                    snapshot_dir=gold["local_snapshot_dir"],
+                    category_root=cat_root if not bounded else None,
+                )
+                if run_analytics and gold is not None
+                else None
+            )
+
+            cleanup_res = None
+            if cleanup_cache_after_commit and bounded and archive and local_archive_override is None:
+                cache_path = Path(archive)
+                spec = get_category_spec(cfg, category)
+                rel = bronze_archive_path(category, spec.archive_filename, dataset_version=cfg.dataset_version)
+                remote = storage.stat(rel)
+                if (
+                    remote is None
+                    or remote.is_dir
+                    or remote.size_bytes != ing["archive_size_bytes"]
+                    or remote.md5 is None
+                    or remote.md5 != md5_file(cache_path)
+                    or ing["archive_sha256"] != sha256_file(cache_path)
+                ):
+                    raise RuntimeError(f"Refusing cache removal without a verified Bronze copy: {category}")
+                cache_path.unlink()
+                cleanup_res = {"archive_removed_bytes": remote.size_bytes}
+            elif cleanup_cache_after_commit and not defer_gold and upload_to_remote:
+                cleanup_summary = cleanup_verified_category_cache(
+                    cfg=cfg,
+                    storage=storage,
+                    db=db,
+                    category=category,
+                    dry_run=False,
+                )
+                cleanup_res = asdict(cleanup_summary)
+
+            with db.session() as sess:
+                MetadataRepository(sess).finish_pipeline_run(run_id, "SUCCEEDED")
+
+            return {
+                "run_id": run_id,
+                "status": "SUCCEEDED",
+                "discover": disc,
+                "ingest": ing,
+                "validate": val,
+                "transform": tr,
+                "quality_metrics": qm,
+                "foreground_diagnostics": diagnostics,
+                "publish_gold": gold,
+                "mlflow_log": mlflow_res,
+                "analytics": ana,
+                "cache_cleanup": cleanup_res,
+            }
+        except Exception as exc:
+            with db.session() as sess:
+                MetadataRepository(sess).finish_pipeline_run(
+                    run_id, "FAILED", error_message=f"[{_classify_failure_category(exc)}] {exc}",
+                )
+            raise

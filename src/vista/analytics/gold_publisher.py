@@ -49,6 +49,7 @@ from vista.contracts.schemas import (
     validate_parquet_file_contract,
     verify_snapshot_directory,
 )
+from vista.ingestion.catalog import OFFICIAL_CATEGORIES
 from vista.logging import get_logger
 from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.models import (
@@ -1162,6 +1163,7 @@ def publish_gold_datasets(
     categories: tuple[str, ...] | list[str] | None = None,
     scope: SnapshotExportScope | None = None,
     exclude_in_flight_stage_run_id: int | None = None,
+    require_complete_mvtec: bool = False,
     _fail_after_staging_for_test: bool = False,
     _crash_hook: Callable[[str], None] | None = None,
     _extraction_hook: Callable[[str, Any], None] | None = None,
@@ -1181,6 +1183,12 @@ def publish_gold_datasets(
       cryptographic verification of all data artifacts and supporting idempotent reconciliation
       across all interruption boundaries.
     """
+    if require_complete_mvtec and (
+        not upload_to_remote
+        or set(cfg.categories) != set(OFFICIAL_CATEGORIES)
+        or cfg.dataset_name != "mvtec_3d_ad"
+    ):
+        raise SnapshotIntegrityError("Complete MVTec publication requires the official catalog and durable storage")
     active_scope = scope or SnapshotExportScope.from_config(cfg, categories=categories)
     gold_root = cfg.local_gold_dir / "mvtec_3d_ad"
     snapshots_root = gold_root / "snapshots"
@@ -1577,6 +1585,34 @@ def publish_gold_datasets(
 
         table_rows["training_ready_samples"] = train_rows
         table_rows["evaluation_samples"] = eval_rows
+        if require_complete_mvtec:
+            official = set(OFFICIAL_CATEGORIES)
+            partitions = {(row["category_name"], row["partition"]) for row in (*train_rows, *eval_rows)}
+            expected_partitions = {(name, partition) for name in official for partition in ("train", "validation", "test")}
+            eligible = {row["sample_pk"] for row in (*train_rows, *eval_rows)}
+            expected_eligible = {
+                pk for pk, row in val_by_pk.items()
+                if row.status in ("PASS", "WARN") and not row.is_cross_split_leak
+            }
+            if (
+                set(scoped_categories) != official
+                or len(source_archives) != len(official)
+                or set(archive_rel_by_cat) != official
+                or set(val_by_pk) != set(scoped_pks)
+                or set(norm_art_by_cat) != official
+                or partitions != expected_partitions
+                or eligible != expected_eligible
+                or {shard["relative_path"] for shard in silver_shards} != set(referenced_shards)
+                or not eligible <= set(qual_by_pk) & set(ml_norm_by_pk)
+                or any(
+                    not row["bronze_archive_relpath"] or not row["silver_shard_relpath"]
+                    or not row["train_manifest_hash"]
+                    for row in (*train_rows, *eval_rows)
+                )
+            ):
+                raise SnapshotIntegrityError(
+                    f"Complete MVTec publication gates failed. Indexed categories: {scoped_categories!r}"
+                )
 
     # 2. Compute deterministic provenance fingerprints & content-addressed snapshot ID
     src_fingerprint = source_dataset_fingerprint(source_archives)

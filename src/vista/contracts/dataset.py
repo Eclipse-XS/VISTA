@@ -107,8 +107,8 @@ class VistaMultimodalDataset:
             raise DataLeakageError(
                 f"Benchmark test labels cannot be requested for partition={partition!r}"
             )
-        if hydrate_mode not in ("on_demand", "category"):
-            raise ValueError(f"Invalid hydrate_mode {hydrate_mode!r}; expected 'on_demand' or 'category'")
+        if hydrate_mode not in ("on_demand", "category", "sample"):
+            raise ValueError(f"Invalid hydrate_mode {hydrate_mode!r}; expected 'on_demand', 'category' or 'sample'")
 
         self.snapshot_dir = snapshot_dir.resolve()
         self.local_bronze_root = local_bronze_root.resolve()
@@ -234,6 +234,7 @@ class VistaMultimodalDataset:
         include_gt: bool = False,
         include_xyz: bool = False,
         lease_stack: ExitStack | None = None,
+        sample_members: tuple[str, ...] | None = None,
     ) -> Path:
         return self._recovery.restore_bronze_file(
             category=category,
@@ -244,6 +245,7 @@ class VistaMultimodalDataset:
             include_gt=include_gt,
             include_xyz=include_xyz,
             lease_stack=lease_stack,
+            sample_members=sample_members,
         )
 
     def _resolve_silver_bundle(
@@ -266,6 +268,13 @@ class VistaMultimodalDataset:
         split = str(rec["split"])
         arch_rel = rec.get("bronze_archive_relpath")
         need_gt = self.partition == "test" and self.include_benchmark_labels
+        sample_members = None
+        if self.hydrate_mode == "sample":
+            sample_members = tuple(
+                str(path)
+                for path in (rec.get("xyz_relpath") if self.include_xyz else None, rec.get("gt_relpath") if need_gt else None)
+                if path
+            )
 
         # Hold active worker leases across the ENTIRE file-read & decode lifecycle so
         # concurrent LRU eviction or cache cleanup cannot delete files being read.
@@ -279,6 +288,7 @@ class VistaMultimodalDataset:
                 include_gt=need_gt,
                 include_xyz=self.include_xyz,
                 lease_stack=lease_stack,
+                sample_members=sample_members,
             )
             buf = np.fromfile(str(rgb_path), dtype=np.uint8)
             bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -310,6 +320,7 @@ class VistaMultimodalDataset:
                     include_gt=need_gt,
                     include_xyz=True,
                     lease_stack=lease_stack,
+                    sample_members=sample_members,
                 )
                 raw_xyz = load_xyz_tiff(xyz_path)
                 if raw_xyz is None:
@@ -367,6 +378,7 @@ class VistaMultimodalDataset:
                         include_gt=True,
                         include_xyz=self.include_xyz,
                         lease_stack=lease_stack,
+                        sample_members=sample_members,
                     )
                     gt_buf = np.fromfile(str(gt_path), dtype=np.uint8)
                     gt_mask = cv2.imdecode(gt_buf, cv2.IMREAD_UNCHANGED)

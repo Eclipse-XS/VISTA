@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import ssl
 from dataclasses import dataclass
 
 import httpx
 
 from vista.config import CategorySpec, VistaConfig
+
+OFFICIAL_CATEGORIES = (
+    "bagel", "cable_gland", "carrot", "cookie", "dowel",
+    "foam", "peach", "potato", "rope", "tire",
+)
 
 
 @dataclass(frozen=True)
@@ -36,7 +42,9 @@ def get_category_spec(cfg: VistaConfig, category: str) -> CategorySpec:
 def probe_category_source(spec: CategorySpec, timeout_s: float = 15.0) -> RemoteSourceCheck:
     """Issue a lightweight HTTP HEAD request to verify archive reachability and byte size."""
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout_s) as client:
+        with httpx.Client(
+            follow_redirects=True, timeout=timeout_s, verify=ssl.create_default_context()
+        ) as client:
             resp = client.head(spec.url, headers={"User-Agent": "VISTA-DE/0.1"})
             length_raw = resp.headers.get("content-length")
             content_length = int(length_raw) if length_raw and length_raw.isdigit() else None

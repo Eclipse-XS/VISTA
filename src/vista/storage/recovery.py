@@ -65,6 +65,8 @@ def validate_archive_member_path(member_name: str) -> str:
     pure = PurePosixPath(cleaned)
     if any(part in ("..", "") for part in pure.parts):
         raise ArchiveSecurityError(f"Path traversal in archive member blocked: {member_name!r}")
+    if any(":" in part or part.endswith((" ", ".")) for part in pure.parts):
+        raise ArchiveSecurityError(f"Unsafe Windows archive member path blocked: {member_name!r}")
     return pure.as_posix()
 
 
@@ -646,6 +648,7 @@ class ArtifactRecoveryManager:
         include_gt: bool = False,
         include_xyz: bool = False,
         lease_stack: ExitStack | None = None,
+        sample_members: tuple[str, ...] | None = None,
     ) -> Path:
         """Resolve local Bronze RGB/GT/XYZ file, restoring safely & process-safely from Bronze `.tar.xz`."""
         norm_rel = validate_archive_member_path(relpath)
@@ -707,7 +710,7 @@ class ArtifactRecoveryManager:
                 local_archive,
                 expected_sha256=arch_sha,
                 expected_size_bytes=arch_sz,
-                include_extraction_headroom=True,
+                include_extraction_headroom=sample_members is None,
                 extraction_expansion_factor=3.5 if include_xyz else 1.5,
             )
 
@@ -734,8 +737,13 @@ class ArtifactRecoveryManager:
             if lease_ctx is not None:
                 lease_ctx.__enter__()
             try:
+                members = (
+                    {norm_rel, *(validate_archive_member_path(name) for name in sample_members)}
+                    if sample_members is not None else None
+                )
                 self._extract_bronze_stream(
-                    verified_archive, category, dest_cat_root, predicate=_should_extract
+                    verified_archive, category, dest_cat_root, predicate=_should_extract,
+                    required_members=members,
                 )
             finally:
                 if lease_ctx is not None:
@@ -866,11 +874,13 @@ class ArtifactRecoveryManager:
         predicate: Callable[[str], bool],
         max_members: int = MAX_ARCHIVE_MEMBERS,
         max_total_bytes: int = MAX_TOTAL_EXTRACT_BYTES,
+        required_members: set[str] | None = None,
     ) -> int:
         dest_cat_root.mkdir(parents=True, exist_ok=True)
         extracted = 0
         total_bytes = 0
-        with tarfile.open(archive_path, mode="r:*") as tf:
+        remaining = set(required_members) if required_members is not None else None
+        with tarfile.open(archive_path, mode="r|*", bufsize=256 * 1024) as tf:
             for count, member in enumerate(tf, start=1):
                 if count > max_members:
                     raise ArchiveSecurityError(
@@ -888,8 +898,14 @@ class ArtifactRecoveryManager:
                 sub_rel = _strip_category_prefix(norm_member, category)
                 if sub_rel is None or not predicate(sub_rel):
                     continue
+                if remaining is not None:
+                    if sub_rel not in remaining:
+                        continue
+                    remaining.remove(sub_rel)
                 target = dest_cat_root / sub_rel
                 if target.is_file():
+                    if remaining is not None and not remaining:
+                        break
                     continue
                 total_bytes += member.size
                 if total_bytes > max_total_bytes:
@@ -913,4 +929,6 @@ class ArtifactRecoveryManager:
                 else:
                     safe_extract_tar_member(tf, member, dest_cat_root, sub_rel)
                 extracted += 1
+                if remaining is not None and not remaining:
+                    break
         return extracted

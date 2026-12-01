@@ -15,10 +15,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from vista.config import VistaConfig
+from vista.ingestion.archive import samples_with_xyz
 from vista.logging import get_logger
 from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.models import QualityMetric, Sample
-from vista.quality.foreground import segment_3d_plane_foreground, segment_rgb_foreground
+from vista.preprocessing.transforms import xyz_to_depth_and_normals
+from vista.quality.foreground import (
+    compare_foreground_strategies,
+    segment_3d_plane_foreground,
+    segment_rgb_foreground,
+)
+from vista.storage.budget import LocalCacheBudgetManager
 from vista.validation.rules import load_rgb_image, load_xyz_tiff
 
 log = get_logger(__name__)
@@ -53,7 +60,7 @@ def _select_diagnostic_samples(
     _pick("High-IoU test/defect", test_anom or valid, lambda r: (r[1].fg_rgb_3d_iou or 0.0, r[0].sample_key), reverse=True)
 
     # 3. Lowest RGB-3D mask agreement (segmentation failure / edge case)
-    _pick("Lowest IoU (failure case)", valid, lambda r: (r[1].fg_rgb_3d_iou or 1.0, r[0].sample_key), reverse=False)
+    _pick("Lowest IoU (failure case)", valid, lambda r: (r[1].fg_rgb_3d_iou, r[0].sample_key), reverse=False)
 
     # 4. Highest foreground 3D missingness (on-object 3D dropout / edge case)
     _pick(
@@ -72,8 +79,10 @@ def generate_foreground_visual_diagnostics(
     category: str,
     category_root: Path,
     output_path: Path | None = None,
+    stream_archive: Path | None = None,
+    budget: LocalCacheBudgetManager | None = None,
 ) -> dict[str, Any]:
-    """Render a 4x5 diagnostic panel (RGB, fg_rgb, fg_3d, RGB-vs-3D Agreement, Depth) for `category`."""
+    """Render representative RGB, foreground, depth, validity and normal examples."""
     with db.session() as sess:
         rows = list(
             sess.execute(
@@ -84,12 +93,15 @@ def generate_foreground_visual_diagnostics(
                     Sample.dataset_version == cfg.dataset_version,
                     QualityMetric.preprocessing_version == cfg.preprocessing.version,
                     QualityMetric.config_hash == cfg.preprocessing.config_hash,
+                    QualityMetric.quality_extractor_version == cfg.quality.extractor_version,
+                    QualityMetric.quality_config_hash == cfg.quality.config_hash,
+                    QualityMetric.fg_method_version == cfg.quality.fg_method_version,
                 )
             ).all()
         )
 
     chosen = _select_diagnostic_samples([(s, q) for s, q in rows])
-    fig_dir = cfg.project_root / "analytics" / "figures"
+    fig_dir = output_path.parent if output_path else cfg.project_root / "analytics" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
     dest = output_path or (fig_dir / f"fg_diagnostics_{category}.png")
 
@@ -97,7 +109,7 @@ def generate_foreground_visual_diagnostics(
         return {"category": category, "figure": None, "cases": []}
 
     n_rows = len(chosen)
-    fig, axes = plt.subplots(n_rows, 5, figsize=(14.5, 2.9 * n_rows), dpi=85)
+    fig, axes = plt.subplots(n_rows, 7, figsize=(19, 2.9 * n_rows), dpi=85)
     if n_rows == 1:
         axes = np.expand_dims(axes, axis=0)
 
@@ -107,6 +119,8 @@ def generate_foreground_visual_diagnostics(
         "fg_3d (Plane >4mm)",
         "Agreement (G=Both, B=RGB, R=3D)",
         "Valid Depth (m)",
+        "Valid XYZ",
+        "Surface Normals",
     ]
     for c_idx, title in enumerate(col_titles):
         axes[0, c_idx].set_title(title, fontsize=10, fontweight="bold")
@@ -115,7 +129,9 @@ def generate_foreground_visual_diagnostics(
     eps = cfg.preprocessing.zero_depth_epsilon
     max_coord = cfg.validation.max_abs_coordinate
 
-    for r_idx, (tag, s, q) in enumerate(chosen):
+    chosen_rows = {s.sample_pk: (index, tag, q) for index, (tag, s, q) in enumerate(chosen)}
+    for s in samples_with_xyz([s for _, s, _ in chosen], category_root, stream_archive, budget):
+        r_idx, tag, q = chosen_rows[s.sample_pk]
         rgb_bgr = load_rgb_image(category_root / str(s.rgb_relpath))
         xyz = load_xyz_tiff(category_root / str(s.xyz_relpath))
         if rgb_bgr is None or xyz is None:
@@ -162,6 +178,13 @@ def generate_foreground_visual_diagnostics(
         axes[r_idx, 2].imshow(ov_3d)
         axes[r_idx, 3].imshow(agree)
         axes[r_idx, 4].imshow(depth_vis, cmap="turbo", vmin=vmin, vmax=vmax)
+        axes[r_idx, 5].imshow(valid_3d, cmap="gray", vmin=0, vmax=1)
+        geometry = xyz_to_depth_and_normals(xyz, cfg.preprocessing, max_abs_coordinate=max_coord)
+        if geometry.normals is not None:
+            normals = geometry.normals
+            normal_rgb = np.nan_to_num((normals + 1.0) * 0.5, nan=0.0).clip(0, 1)
+            normal_rgb[~np.isfinite(normals).all(axis=-1)] = 0
+            axes[r_idx, 6].imshow(normal_rgb)
 
         short_id = f"{s.split}/{s.defect_type}/{s.sample_id}"
         ylabel = (
@@ -170,7 +193,7 @@ def generate_foreground_visual_diagnostics(
             f"FGmiss={100*(q.fg_missing_3d_ratio or 0):.1f}% | BGmiss={100*(q.bg_missing_3d_ratio or 0):.1f}%"
         )
         axes[r_idx, 0].set_ylabel(ylabel, fontsize=8, fontweight="bold")
-        for c_idx in range(5):
+        for c_idx in range(len(col_titles)):
             axes[r_idx, c_idx].set_xticks([])
             axes[r_idx, c_idx].set_yticks([])
 
@@ -186,6 +209,9 @@ def generate_foreground_visual_diagnostics(
                 "fg_missing_3d_pct": round(100.0 * float(q.fg_missing_3d_ratio or 0.0), 2),
                 "bg_missing_3d_pct": round(100.0 * float(q.bg_missing_3d_ratio or 0.0), 2),
                 "fg_plane_inlier_ratio": round(float(q.fg_plane_inlier_ratio or 0.0), 4),
+                "foreground_proxy_comparison": compare_foreground_strategies(
+                    rgb_bgr, xyz, zero_depth_epsilon=eps, max_abs_coordinate=max_coord,
+                ),
             }
         )
 
@@ -199,9 +225,13 @@ def generate_foreground_visual_diagnostics(
     plt.close(fig)
 
     # Persist lightweight JSON index next to figures so cross-category reports stay traceable even after cache cleanup
-    meta_path = fig_dir / f"fg_diagnostics_{category}.json"
+    meta_path = dest.with_suffix(".json")
     meta_payload = {
         "category": category,
+        "dataset_version": cfg.dataset_version,
+        "foreground_version": cfg.quality.fg_method_version,
+        "quality_config_hash": cfg.quality.config_hash,
+        "interpretation": "Cross-mask IoU measures agreement between heuristics. No reference foreground masks were used.",
         "figure": dest.name,
         "cases": case_records,
     }

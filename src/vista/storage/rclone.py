@@ -92,7 +92,6 @@ def classify_rclone_failure(
         tok in low
         for tok in (
             "didn't find section in config file",
-            "failed to create file system",
             "unknown flag",
             "command not found",
             "not recognized as an internal",

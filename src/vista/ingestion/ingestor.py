@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import tarfile
+from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from vista.config import VistaConfig
+from vista.ingestion.archive import SPLITS, stage_archive
 from vista.ingestion.catalog import get_category_spec, probe_category_source
 from vista.ingestion.downloader import download_resumable
 from vista.logging import get_logger
@@ -19,10 +20,11 @@ from vista.metadata.repository import MetadataRepository
 from vista.storage.base import StorageBackend, md5_file, sha256_file
 from vista.storage.budget import LocalCacheBudgetManager
 from vista.storage.paths import bronze_archive_path, bronze_manifest_path, bronze_raw_sample_path
+from vista.storage.recovery import validate_archive_member_path
 
 log = get_logger(__name__)
 
-VALID_SPLITS = ("train", "validation", "test")
+VALID_SPLITS = SPLITS
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class IngestionSummary:
     manifest_remote_uri: str
     samples_discovered: int
     extracted_dir: Path
+    stream_archive: Path | None = None
 
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> Path:
@@ -59,6 +62,11 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> Path:
     with tarfile.open(archive_path, mode="r:*") as tf:
         members = tf.getmembers()
         for member in members:
+            if member.isdir() and member.name in (".", "./"):
+                continue
+            validate_archive_member_path(member.name)
+            if not (member.isdir() or member.isfile()) or getattr(member, "sparse", None) is not None:
+                raise RuntimeError(f"Unsafe tar member type blocked: {member.name!r}")
             target = (dest_resolved / member.name).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Unsafe tar member path blocked: {member.name!r}")
@@ -138,6 +146,31 @@ def discover_category_samples(category_root: Path, category: str) -> list[Discov
     return discovered
 
 
+def _indexed_samples(
+    files: dict[str, tuple[int, str]], root: Path, category: str
+) -> list[DiscoveredSampleFiles]:
+    groups: dict[tuple[str, str, str], dict[str, Path]] = defaultdict(dict)
+    for rel in files:
+        if rel == "class_ids.json":
+            continue
+        split, defect, modality, filename = rel.split("/")
+        key = (split, defect, Path(filename).stem)
+        if modality in groups[key]:
+            raise ValueError(f"Duplicate {modality} for {category}:{key}")
+        groups[key][modality] = root / rel
+    splits = {split for split, _, _ in groups}
+    if splits != set(VALID_SPLITS):
+        raise ValueError(f"Archive for {category} is missing official splits: {set(VALID_SPLITS) - splits}")
+    if any(split != "test" and defect != "good" for split, defect, _ in groups):
+        raise ValueError(f"Unexpected defective train or validation samples in {category}")
+    return [
+        DiscoveredSampleFiles(category, split, defect, sample_id, mods.get("rgb"), mods.get("xyz"), mods.get("gt"))
+        for (split, defect, sample_id), mods in sorted(
+            groups.items(), key=lambda item: (VALID_SPLITS.index(item[0][0]), *item[0][1:])
+        )
+    ]
+
+
 def ingest_category_to_bronze(
     *,
     cfg: VistaConfig,
@@ -147,6 +180,7 @@ def ingest_category_to_bronze(
     run_id: str,
     local_archive_override: Path | None = None,
     upload_archive_to_remote: bool = True,
+    stream_root: Path | None = None,
 ) -> IngestionSummary:
     """Acquire one MVTec 3D-AD category, upload immutable Bronze archive + manifest, and index samples.
 
@@ -177,6 +211,9 @@ def ingest_category_to_bronze(
         min_free_disk_bytes=int(cfg.min_free_disk_gb * (1024**3)),
     )
 
+    remote_archive_rel = bronze_archive_path(
+        category, spec.archive_filename, dataset_version=cfg.dataset_version
+    )
     with ExitStack() as budget_stack:
         if local_archive_override is not None:
             archive_path = local_archive_override.resolve()
@@ -188,83 +225,87 @@ def ingest_category_to_bronze(
             extract_req = LocalCacheBudgetManager.estimate_peak_temp_bytes(
                 archive_size, include_extraction=True, expansion_factor=2.2
             ) - archive_size
-            budget_stack.enter_context(
-                budget_mgr.reserve_space(
-                    max(0, extract_req),
-                    label=f"ingest_extract:{category}",
-                    protected_paths={archive_path, extracted_base},
+            if stream_root is None:
+                budget_stack.enter_context(
+                    budget_mgr.reserve_space(
+                        max(0, extract_req),
+                        label=f"ingest_extract:{category}",
+                        protected_paths={archive_path, extracted_base},
+                    )
                 )
-            )
         else:
-            probe = probe_category_source(spec)
-            if not probe.reachable:
-                raise RuntimeError(
-                    f"Official MVTec 3D-AD archive unreachable for {category!r}: "
-                    f"status={probe.status_code}, error={probe.error}"
-                )
             archive_dest = cache_archive_dir / spec.archive_filename
-            est_arch_bytes = probe.content_length or (spec.approx_size_mb * 1024 * 1024)
+            remote = storage.stat(remote_archive_rel) if upload_archive_to_remote else None
+            probe = None if remote is not None else probe_category_source(spec)
+            if probe is not None and (not probe.reachable or not probe.content_length):
+                raise RuntimeError(
+                    f"Source archive size could not be established for {category!r}: "
+                    f"HTTP {probe.status_code}, {probe.error}"
+                )
+            archive_expected = remote.size_bytes if remote is not None else probe.content_length
+            part = archive_dest.with_suffix(archive_dest.suffix + ".part")
+            final_size = archive_dest.stat().st_size if archive_dest.is_file() else 0
+            if final_size and final_size != archive_expected:
+                raise ValueError(f"Cached archive has unexpected size: {archive_dest}")
+            partial_size = part.stat().st_size if part.is_file() and remote is None else 0
             peak_req = LocalCacheBudgetManager.estimate_peak_temp_bytes(
-                est_arch_bytes, include_extraction=True, expansion_factor=2.2
+                archive_expected, include_extraction=stream_root is None, expansion_factor=2.2
             )
-            res = budget_stack.enter_context(
+            reserve = budget_stack.enter_context(
                 budget_mgr.reserve_space(
-                    peak_req,
+                    max(0, peak_req - (final_size or partial_size)),
                     label=f"ingest_download:{category}",
-                    protected_paths={archive_dest, extracted_base},
+                    protected_paths={archive_dest, part, extracted_base},
                 )
             )
-            dl = download_resumable(
-                spec.url,
-                archive_dest,
-                expected_size_bytes=probe.content_length,
-            )
-            res.reconcile(dl.size_bytes)
-            archive_path = dl.local_path
-            archive_size = dl.size_bytes
-            archive_sha256 = dl.sha256
-            archive_md5 = dl.md5
+            if remote is not None:
+                archive_path = storage.download_file(remote_archive_rel, archive_dest)
+                archive_size = archive_path.stat().st_size
+                archive_md5 = md5_file(archive_path)
+                archive_sha256 = sha256_file(archive_path)
+                if archive_size != archive_expected or (remote.md5 and remote.md5 != archive_md5):
+                    raise ValueError(f"Remote Bronze archive failed size/checksum verification: {category}")
+            else:
+                assert probe is not None
+                dl = download_resumable(
+                    spec.url, archive_dest, expected_size_bytes=archive_expected,
+                    expected_etag=probe.etag,
+                    range_size_bytes=64 * 1024 * 1024 if probe.accept_ranges else None,
+                )
+                archive_path, archive_size = dl.local_path, dl.size_bytes
+                archive_sha256, archive_md5 = dl.sha256, dl.md5
+            reserve.reconcile(max(0, archive_size - (final_size or partial_size)))
+            if stream_root is not None:
+                reserve.release()
 
-        # Upload immutable Bronze source archive to remote storage (Google Drive / S3)
-        remote_archive_rel = bronze_archive_path(
-            category, spec.archive_filename, dataset_version=cfg.dataset_version
-        )
+        member_index = None
+        if stream_root is not None:
+            category_root = stream_root
+            member_index = stage_archive(archive_path, category, category_root, budget_mgr)
+            samples = _indexed_samples(member_index, category_root, category)
+        else:
+            marker_file = extracted_base / ".extracted.json"
+            try:
+                marker = json.loads(marker_file.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                marker = {}
+            if marker.get("archive_sha256") != archive_sha256:
+                log.info("extracting_bronze_archive", category=category, archive=str(archive_path))
+                _safe_extract_tar(archive_path, extracted_base)
+                marker_file.write_text(
+                    json.dumps({"archive_sha256": archive_sha256}), encoding="utf-8"
+                )
+            category_root = locate_category_root(extracted_base, category)
+            samples = discover_category_samples(category_root, category)
+        if not samples:
+            raise ValueError(f"Archive contains no sample files for {category!r}")
+
         archive_uploaded_now = False
         if upload_archive_to_remote:
             _, archive_uploaded_now = storage.upload_file(
                 archive_path, remote_archive_rel, overwrite=False
             )
         archive_remote_uri = storage.full_uri(remote_archive_rel)
-
-        # Extract into local bounded Bronze working directory (idempotent checkpoint marker)
-        marker_file = extracted_base / ".extracted.json"
-        need_extract = True
-        if marker_file.is_file():
-            try:
-                marker = json.loads(marker_file.read_text(encoding="utf-8"))
-                if marker.get("archive_sha256") == archive_sha256:
-                    need_extract = False
-            except json.JSONDecodeError:
-                need_extract = True
-
-        if need_extract:
-            log.info("extracting_bronze_archive", category=category, archive=str(archive_path))
-            _safe_extract_tar(archive_path, extracted_base)
-            marker_file.write_text(
-                json.dumps(
-                    {
-                        "category": category,
-                        "archive_filename": spec.archive_filename,
-                        "archive_sha256": archive_sha256,
-                        "extracted_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-
-    category_root = locate_category_root(extracted_base, category)
-    samples = discover_category_samples(category_root, category)
     log.info("bronze_samples_discovered", category=category, count=len(samples))
 
     # Build immutable provenance manifest JSON and upload to Bronze
@@ -318,13 +359,16 @@ def ingest_category_to_bronze(
             xyz_rel = s.xyz_path.relative_to(category_root).as_posix() if s.xyz_path else None
             gt_rel = s.gt_path.relative_to(category_root).as_posix() if s.gt_path else None
 
-            rgb_sha = sha256_file(s.rgb_path) if s.rgb_path else None
-            xyz_sha = sha256_file(s.xyz_path) if s.xyz_path else None
-            gt_sha = sha256_file(s.gt_path) if s.gt_path else None
+            def inventory(path: Path | None, relative: str | None) -> tuple[int | None, str | None]:
+                if path is None or relative is None:
+                    return None, None
+                if member_index is not None:
+                    return member_index[relative]
+                return path.stat().st_size, sha256_file(path)
 
-            rgb_sz = s.rgb_path.stat().st_size if s.rgb_path else None
-            xyz_sz = s.xyz_path.stat().st_size if s.xyz_path else None
-            gt_sz = s.gt_path.stat().st_size if s.gt_path else None
+            rgb_sz, rgb_sha = inventory(s.rgb_path, rgb_rel)
+            xyz_sz, xyz_sha = inventory(s.xyz_path, xyz_rel)
+            gt_sz, gt_sha = inventory(s.gt_path, gt_rel)
 
             is_anom: bool | None
             if s.split in ("train", "validation"):
@@ -426,4 +470,5 @@ def ingest_category_to_bronze(
         manifest_remote_uri=manifest_remote_uri,
         samples_discovered=len(samples),
         extracted_dir=category_root,
+        stream_archive=archive_path if stream_root is not None else None,
     )

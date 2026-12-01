@@ -55,6 +55,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-upload", action="store_true", help="Skip uploading Bronze/Silver/Gold to remote storage.")
     p_run.add_argument("--skip-analytics", action="store_true", help="Skip dbt build & EDA report generation.")
     p_run.add_argument("--cleanup-cache", action="store_true", help="Safely reclaim local Bronze/Silver/archive cache after verified remote commit.")
+    p_run.add_argument("--bounded", action="store_true", help="Stream XYZ and publish one Silver split at a time.")
+    p_run.add_argument("--defer-gold", action="store_true", help="End after quality and normalization. Requires --skip-analytics.")
 
     p_clean = sub.add_parser("cleanup-cache", help="Verify remote Bronze/Silver/Gold artifacts and safely reclaim local cache for one category.")
     p_clean.add_argument("category", help="Category name to reclaim local cache for.")
@@ -62,6 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_gold = sub.add_parser("publish-gold", help="Publish an immutable Gold snapshot from PostgreSQL.")
     p_gold.add_argument("--no-upload", action="store_true")
+    p_gold.add_argument("--require-complete-mvtec", action="store_true", help="Require all official categories and validated ML partitions.")
 
     p_ver = sub.add_parser("verify-snapshot", help="Independently verify a committed Gold snapshot.")
     p_ver.add_argument("snapshot_dir", type=Path, nargs="?", default=None)
@@ -158,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             upload_to_remote=not args.no_upload,
             run_analytics=not args.skip_analytics,
             cleanup_cache_after_commit=args.cleanup_cache,
+            bounded=args.bounded,
+            defer_gold=args.defer_gold,
         )
         print(json.dumps(result, indent=2, default=str))
         return 0
@@ -204,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=run_id,
                 upload_to_remote=not args.no_upload,
                 exclude_in_flight_stage_run_id=stage_id,
+                require_complete_mvtec=args.require_complete_mvtec,
             )
         except Exception as exc:
             with db.session() as sess:
