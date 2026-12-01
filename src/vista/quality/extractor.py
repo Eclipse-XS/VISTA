@@ -92,10 +92,7 @@ def extract_category_quality(
 
     for s in samples_with_xyz(samples, category_root, stream_archive, budget):
         vr = val_rows.get(s.sample_pk)
-        if vr is not None and (
-            not vr.rgb_decoded or not vr.xyz_decoded or not vr.spatial_aligned
-            or vr.xyz_channels != cfg.validation.expected_xyz_channels
-        ):
+        if vr is not None and (not vr.rgb_decoded or not vr.xyz_decoded):
             skipped += 1
             continue
         if not s.rgb_relpath or not s.xyz_relpath:
@@ -103,7 +100,13 @@ def extract_category_quality(
             continue
         rgb_arr = load_rgb_image(category_root / s.rgb_relpath)
         xyz_arr = load_xyz_tiff(category_root / s.xyz_relpath)
-        if rgb_arr is None or xyz_arr is None:
+        if (
+            rgb_arr is None
+            or xyz_arr is None
+            or xyz_arr.ndim != 3
+            or xyz_arr.shape[2] != cfg.validation.expected_xyz_channels
+            or rgb_arr.shape[:2] != xyz_arr.shape[:2]
+        ):
             skipped += 1
             continue
 
