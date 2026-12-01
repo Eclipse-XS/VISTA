@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from vista.config import VistaConfig
+from vista.contracts.schemas import validate_silver_geometry_consistency
 from vista.ingestion.archive import SPLITS, samples_with_xyz
 from vista.logging import get_logger
 from vista.metadata.database import DatabaseSessionManager
@@ -289,6 +290,10 @@ def transform_category_to_silver(
             prep,
             max_abs_coordinate=cfg.validation.max_abs_coordinate,
         )
+        if stream_archive is not None:
+            validate_silver_geometry_consistency(
+                depth=out.depth, valid_mask=out.valid_mask, normals=out.normals,
+            )
 
         # Verify spatial alignment with validated RGB dimensions
         aligned = True

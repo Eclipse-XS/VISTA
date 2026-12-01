@@ -20,7 +20,11 @@ from sqlalchemy import select
 from vista.analytics.gold_publisher import resolve_latest_snapshot_dir
 from vista.config import VistaConfig
 from vista.contracts.dataset import VistaMultimodalDataset
-from vista.contracts.schemas import CONTRACT_VERSION, verify_snapshot_directory
+from vista.contracts.schemas import (
+    CONTRACT_VERSION,
+    validate_silver_geometry_consistency,
+    verify_snapshot_directory,
+)
 from vista.ingestion.catalog import OFFICIAL_CATEGORIES, probe_category_source
 from vista.metadata.database import (
     DatabaseSessionManager,
@@ -523,6 +527,14 @@ def _cold_load(
             selected
         ]
         validation = VistaMultimodalDataset(partition="validation", **kwargs)[0]
+        geometry = {
+            sample.partition: validate_silver_geometry_consistency(
+                depth=sample.depth,
+                valid_mask=sample.valid_mask,
+                normals=sample.normals,
+            )
+            for sample in (train, validation, test)
+        }
         if test.sample_key != evaluation[selected]["sample_key"]:
             raise ValueError("Evaluation inventory and loader disagree on sample identity")
         if evaluation[selected]["gt_sha256"] and (
@@ -548,6 +560,7 @@ def _cold_load(
             "evaluation_gt_recovered": test.gt_mask is not None,
             "validation_sample": validation.sample_key,
             "verified_shards": verified_shards,
+            "geometry": geometry,
         }
 
 
@@ -724,6 +737,11 @@ def main() -> int:
     ]
     if metadata is not None:
         by_name = {category["category_name"]: category for category in categories}
+        unexpected = sorted(
+            {sample.category_name for sample in metadata["samples"]} - by_name.keys()
+        )
+        if unexpected:
+            report["errors"]["category_scope"] = f"Unexpected PostgreSQL categories: {unexpected}"
         validated = {record.sample_pk: record for record in metadata["validation"]}
         groups = defaultdict(list)
         for sample in metadata["samples"]:
@@ -751,6 +769,8 @@ def main() -> int:
             )
             if leaks:
                 for sample in group:
+                    if sample.category_name not in by_name:
+                        continue
                     by_name[sample.category_name]["gates"]["Validate"] = "FAIL"
                     by_name[sample.category_name]["evidence"]["Validate"] = (
                         "Unisolated exact cross-category test overlap"
@@ -860,7 +880,10 @@ def main() -> int:
     )
     (args.output_dir / "coverage.md").write_text("\n".join(markdown) + "\n", encoding="utf-8")
     required = GATES[:6] if args.prepublish else GATES
-    return 0 if all(all(c["gates"][g] == "PASS" for g in required) for c in categories) else 1
+    complete = "category_scope" not in report["errors"] and all(
+        all(c["gates"][g] == "PASS" for g in required) for c in categories
+    )
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":
