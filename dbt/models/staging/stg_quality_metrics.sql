@@ -1,9 +1,22 @@
+WITH schema_stub AS (
+    SELECT
+        CAST(NULL AS VARCHAR) AS quality_extractor_version,
+        CAST(NULL AS VARCHAR) AS quality_config_hash
+    WHERE FALSE
+),
+src AS (
+    SELECT * FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/quality_metrics.parquet')
+    UNION ALL BY NAME
+    SELECT * FROM schema_stub
+)
 SELECT
     metric_id,
     sample_pk,
     run_id,
     preprocessing_version,
     config_hash,
+    quality_extractor_version,
+    quality_config_hash,
     rgb_brightness_mean,
     rgb_brightness_std,
     rgb_contrast_rms,
@@ -29,10 +42,30 @@ SELECT
     z_span,
     bbox_volume,
     point_density_proxy,
+    fg_method_version,
+    fg_area_ratio,
+    fg_3d_area_ratio,
+    fg_rgb_3d_iou,
+    fg_bbox_fill_ratio,
+    fg_center_offset_norm,
+    fg_rgb_brightness_mean,
+    fg_rgb_contrast_rms,
+    fg_rgb_laplacian_var,
+    fg_rgb_saturation_mean,
+    fg_rgb_underexposed_ratio,
+    fg_rgb_overexposed_ratio,
+    fg_valid_3d_ratio,
+    fg_missing_3d_ratio,
+    bg_missing_3d_ratio,
+    bg_rgb_brightness_mean,
+    fg_z_mean,
+    fg_z_std,
+    fg_height_above_plane_max,
+    fg_plane_inlier_ratio,
     z_mean_robust_z,
     missing_ratio_robust_z,
     sharpness_robust_z,
     rgb_quality_outlier_flag,
     geometry_outlier_flag,
     CAST(computed_at AS TIMESTAMPTZ) AS computed_at
-FROM read_parquet('{{ env_var("VISTA_GOLD_DIR") }}/quality_metrics.parquet')
+FROM src

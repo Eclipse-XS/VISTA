@@ -92,16 +92,51 @@ def is_bronze_path(normalized_path: str) -> bool:
     return normalized_path == "bronze" or normalized_path.startswith("bronze/")
 
 
-def bronze_archive_path(category: str, archive_filename: str) -> str:
-    return validate_workspace_path(f"bronze/mvtec_3d_ad/{category}/archives/{archive_filename}")
+def _dataset_version_segment(dataset_version: str | None) -> str:
+    """Return optional dataset-version path segment.
+
+    Preserves existing canonical `1.0.0` paths unchanged so all committed `1.0.0`
+    Bronze archives, Silver shards, and Gold snapshots remain 100% immutable and
+    addressable, while isolating any distinct dataset version (e.g., `2.0.0`).
+    """
+    ver = (dataset_version or "1.0.0").strip()
+    if ver == "1.0.0":
+        return ""
+    return f"{ver}/"
 
 
-def bronze_manifest_path(category: str, filename: str = "manifest.json") -> str:
-    return validate_workspace_path(f"bronze/mvtec_3d_ad/{category}/manifests/{filename}")
+def bronze_archive_path(
+    category: str, archive_filename: str, *, dataset_version: str = "1.0.0"
+) -> str:
+    vseg = _dataset_version_segment(dataset_version)
+    return validate_workspace_path(f"bronze/mvtec_3d_ad/{vseg}{category}/archives/{archive_filename}")
 
 
-def bronze_raw_sample_path(category: str, relative_posix: str) -> str:
-    return validate_workspace_path(f"bronze/mvtec_3d_ad/{category}/raw/{relative_posix}")
+def bronze_manifest_path(
+    category: str, filename: str = "manifest.json", *, dataset_version: str = "1.0.0"
+) -> str:
+    vseg = _dataset_version_segment(dataset_version)
+    return validate_workspace_path(f"bronze/mvtec_3d_ad/{vseg}{category}/manifests/{filename}")
+
+
+def bronze_raw_sample_path(
+    category: str, relative_posix: str, *, dataset_version: str = "1.0.0"
+) -> str:
+    vseg = _dataset_version_segment(dataset_version)
+    return validate_workspace_path(f"bronze/mvtec_3d_ad/{vseg}{category}/raw/{relative_posix}")
+
+
+def silver_category_prefix(
+    preprocessing_version: str,
+    config_hash: str,
+    category: str,
+    *,
+    dataset_version: str = "1.0.0",
+) -> str:
+    vseg = _dataset_version_segment(dataset_version)
+    return validate_workspace_path(
+        f"silver/mvtec_3d_ad/{vseg}{preprocessing_version}_{config_hash}/{category}"
+    )
 
 
 def silver_artifact_path(
@@ -119,3 +154,23 @@ def silver_artifact_path(
 
 def gold_table_path(dataset_version: str, table_name: str) -> str:
     return validate_workspace_path(f"gold/mvtec_3d_ad/{dataset_version}/{table_name}.parquet")
+
+
+def gold_snapshot_prefix(snapshot_id: str) -> str:
+    return validate_workspace_path(f"gold/mvtec_3d_ad/snapshots/{snapshot_id}")
+
+
+def gold_snapshot_file_path(snapshot_id: str, filename: str) -> str:
+    return validate_workspace_path(f"gold/mvtec_3d_ad/snapshots/{snapshot_id}/{filename}")
+
+
+def gold_latest_pointer_path() -> str:
+    return validate_workspace_path("gold/mvtec_3d_ad/LATEST_SNAPSHOT.json")
+
+
+def postgres_backup_prefix(backup_id: str) -> str:
+    return validate_workspace_path(f"manifests/backups/postgres/{backup_id}")
+
+
+def postgres_backup_file_path(backup_id: str, filename: str) -> str:
+    return validate_workspace_path(f"manifests/backups/postgres/{backup_id}/{filename}")

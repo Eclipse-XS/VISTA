@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -9,10 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from vista.config import VistaConfig
+from vista.ingestion.archive import samples_with_xyz
 from vista.logging import get_logger
 from vista.metadata.database import DatabaseSessionManager
 from vista.metadata.repository import MetadataRepository
 from vista.storage.base import StorageBackend
+from vista.storage.budget import LocalCacheBudgetManager
 from vista.storage.paths import validate_workspace_path
 from vista.validation.rules import (
     SampleValidationReport,
@@ -47,6 +50,8 @@ def validate_category(
     category: str,
     category_root: Path,
     run_id: str,
+    stream_archive: Path | None = None,
+    budget: LocalCacheBudgetManager | None = None,
 ) -> ValidationSummary:
     """Validate all discovered samples for a category and persist statuses & quarantine manifests."""
     with db.session() as sess:
@@ -66,9 +71,7 @@ def validate_category(
     reports: list[SampleValidationReport] = []
     rgb_hash_groups: dict[str, list[SampleValidationReport]] = defaultdict(list)
     xyz_hash_groups: dict[str, list[SampleValidationReport]] = defaultdict(list)
-    sample_hashes: dict[int, tuple[str | None, str | None]] = {}
-
-    for s in samples:
+    for s in samples_with_xyz(samples, category_root, stream_archive, budget):
         rgb_p = (category_root / s.rgb_relpath) if s.rgb_relpath else None
         xyz_p = (category_root / s.xyz_relpath) if s.xyz_relpath else None
         gt_p = (category_root / s.gt_relpath) if s.gt_relpath else None
@@ -85,11 +88,14 @@ def validate_category(
             class_id_map=class_id_map,
         )
         reports.append(rep)
-        sample_hashes[s.sample_pk] = (s.rgb_sha256, s.xyz_sha256)
         if s.rgb_sha256:
             rgb_hash_groups[s.rgb_sha256].append(rep)
         if s.xyz_sha256:
             xyz_hash_groups[s.xyz_sha256].append(rep)
+
+    # Keep canonical sample order stable regardless of the archive's physical order.
+    priority = {s.sample_pk: i for i, s in enumerate(samples)}
+    reports.sort(key=lambda report: priority[report.sample_pk])
 
     # Cross-sample exact duplicate & train/val/test leakage checks
     def _mark_group_duplicates(groups: dict[str, list[SampleValidationReport]], modality: str) -> None:
@@ -100,6 +106,7 @@ def validate_category(
             has_train_or_val = any(sp in ("train", "validation") for sp in splits_in_group)
             has_test = "test" in splits_in_group
             is_leak = has_train_or_val and has_test
+            grp.sort(key=lambda report: priority[report.sample_pk])
             canonical = grp[0]
 
             for idx, r in enumerate(grp):
@@ -170,7 +177,9 @@ def validate_category(
             repo.upsert_validation_result(
                 sample_pk=rep.sample_pk,
                 run_id=run_id,
-                validation_version=VALIDATION_VERSION,
+                validation_version=cfg.validation.rules_version,
+                validation_config_hash=cfg.validation.config_hash,
+                validation_config_json=json.dumps(cfg.validation.canonical_dict(), sort_keys=True),
                 status=rep.status,
                 rgb_present=rep.rgb_present,
                 xyz_present=rep.xyz_present,
@@ -224,16 +233,29 @@ def validate_category(
     q_payload = {
         "category": category,
         "dataset_version": cfg.dataset_version,
-        "validation_version": VALIDATION_VERSION,
+        "validation_version": cfg.validation.rules_version,
+        "validation_config_hash": cfg.validation.config_hash,
+        "validation_config": cfg.validation.canonical_dict(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "summary": counts,
         "quarantined_samples": quarantined_records,
     }
-    q_local.write_text(json.dumps(q_payload, indent=2), encoding="utf-8")
-    q_remote_rel = validate_workspace_path(
-        f"quarantine/mvtec_3d_ad/{category}/quarantine_manifest.json"
-    )
-    storage.upload_file(q_local, q_remote_rel, overwrite=True)
+    if stream_archive is not None:
+        q_payload.pop("generated_at")
+        payload = json.dumps(q_payload, indent=2, sort_keys=True).encode()
+        suffix = hashlib.sha256(payload).hexdigest()
+        q_remote_rel = validate_workspace_path(
+            f"quarantine/mvtec_3d_ad/{cfg.dataset_version}/{category}/{suffix}.json"
+        )
+        storage.write_bytes(
+            payload, q_remote_rel, tmp_dir=category_root, overwrite=False
+        )
+    else:
+        q_local.write_text(json.dumps(q_payload, indent=2), encoding="utf-8")
+        q_remote_rel = validate_workspace_path(
+            f"quarantine/mvtec_3d_ad/{category}/quarantine_manifest.json"
+        )
+        storage.upload_file(q_local, q_remote_rel, overwrite=True)
     quarantine_uri = storage.full_uri(q_remote_rel)
 
     log.info(

@@ -9,6 +9,7 @@ import cv2
 import duckdb
 import numpy as np
 import pyarrow.parquet as pq
+import pytest
 import tifffile
 from sqlalchemy import func, select
 
@@ -23,13 +24,14 @@ from vista.config import (
     ValidationConfig,
     VistaConfig,
 )
+from vista.contracts.dataset import VistaMultimodalDataset
 from vista.ingestion.ingestor import ingest_category_to_bronze
 from vista.metadata.database import DatabaseSessionManager, create_db_engine, init_db
-from vista.metadata.models import ArtifactLineage, Sample, SilverArtifact, ValidationResult
+from vista.metadata.models import ArtifactLineage, Sample, SilverArtifact
 from vista.metadata.repository import MetadataRepository
 from vista.preprocessing.processor import transform_category_to_silver
 from vista.quality.extractor import extract_category_quality
-from vista.storage import LocalStorageBackend, sha256_file
+from vista.storage import LocalCacheBudgetManager, LocalStorageBackend, sha256_file
 from vista.validation.validator import validate_category
 
 
@@ -115,7 +117,8 @@ def _create_mini_mvtec_archive(base_dir: Path) -> Path:
     return archive_path
 
 
-def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bounded", (False, True))
+def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path, bounded: bool) -> None:
     archive_path = _create_mini_mvtec_archive(tmp_path)
     project_root = Path(__file__).resolve().parents[2]
 
@@ -156,6 +159,12 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
     engine = create_db_engine(cfg.database)
     init_db(engine)
     db = DatabaseSessionManager(engine)
+    stream_root = cfg.storage.local_cache_dir / "staged" if bounded else None
+    budget = LocalCacheBudgetManager(
+        state_dir=cfg.storage.local_cache_dir, managed_roots=(cfg.storage.local_cache_dir,),
+        max_cache_bytes=2 * 1024**2, min_free_disk_bytes=0,
+    ) if bounded else None
+    source = {"stream_archive": archive_path, "budget": budget} if bounded else {}
 
     with db.session() as sess:
         MetadataRepository(sess).start_pipeline_run(
@@ -174,6 +183,7 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         run_id="run-1",
         local_archive_override=archive_path,
+        stream_root=stream_root,
     )
     assert ing1.archive_uploaded_now is True
     assert ing1.samples_discovered == 9
@@ -185,6 +195,7 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         run_id="run-1",
         local_archive_override=archive_path,
+        stream_root=stream_root,
     )
     assert ing2.archive_uploaded_now is False
     with db.session() as sess:
@@ -198,6 +209,7 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         category_root=ing1.extracted_dir,
         run_id="run-1",
+        **source,
     )
     assert val.failed == 1
     assert val.quarantined == 2  # both sides of train/test leak are quarantined
@@ -212,6 +224,7 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         category_root=ing1.extracted_dir,
         run_id="run-1",
+        **source,
     )
     assert tr1.samples_transformed == 6
     assert tr1.samples_excluded_quarantine == 3
@@ -225,35 +238,31 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         category_root=ing1.extracted_dir,
         run_id="run-1",
+        **source,
     )
     assert tr2.samples_transformed == 0
     assert tr2.samples_resumed_skipped == 6
+    if bounded:
+        assert not list(stream_root.rglob("*.tiff"))
+        assert not list(stream_root.rglob("*.npz"))
+        assert not list(stream_root.rglob("*.tar"))
 
-    # Delete one local Silver file to simulate interrupted job and verify deterministic recovery
-    with db.session() as sess:
-        sa_row = sess.execute(select(SilverArtifact)).scalars().first()
-        assert sa_row is not None
-        orig_sha = sa_row.depth_sha256
-        rel_after_cat = sa_row.depth_relpath.split("/cable_gland/", 1)[1]
-    target_npz = (
-        cfg.local_silver_dir
-        / "mvtec_3d_ad"
-        / f"{cfg.preprocessing.version}_{cfg.preprocessing.config_hash}"
-        / "cable_gland"
-        / rel_after_cat
-    )
-    target_npz.unlink()
-    tr3 = transform_category_to_silver(
-        cfg=cfg,
-        storage=storage,
-        db=db,
-        category="cable_gland",
-        category_root=ing1.extracted_dir,
-        run_id="run-1",
-    )
-    assert tr3.samples_transformed == 1
-    assert tr3.samples_resumed_skipped == 5
-    assert sha256_file(target_npz) == orig_sha
+    if not bounded:
+        # Delete one local Silver file to simulate interrupted job and verify deterministic recovery.
+        with db.session() as sess:
+            sa_row = sess.execute(select(SilverArtifact)).scalars().first()
+            assert sa_row is not None
+            orig_sha = sa_row.depth_sha256
+            depth_rel = sa_row.depth_relpath
+        target_npz = cfg.local_silver_dir / depth_rel.removeprefix("silver/")
+        target_npz.unlink()
+        tr3 = transform_category_to_silver(
+            cfg=cfg, storage=storage, db=db, category="cable_gland",
+            category_root=ing1.extracted_dir, run_id="run-1",
+        )
+        assert tr3.samples_transformed == 1
+        assert tr3.samples_resumed_skipped == 5
+        assert sha256_file(target_npz) == orig_sha
 
     with db.session() as sess:
         assert sess.execute(select(func.count(ArtifactLineage.lineage_id))).scalar_one() == 6
@@ -265,6 +274,7 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
         category="cable_gland",
         category_root=ing1.extracted_dir,
         run_id="run-1",
+        **source,
     )
     assert qm.samples_scored == 8  # 9 minus 1 unreadable corrupt PNG
     assert qm.samples_skipped == 1
@@ -272,25 +282,44 @@ def test_full_pipeline_idempotency_quarantine_resume_and_dbt(tmp_path: Path) -> 
     with db.session() as sess:
         MetadataRepository(sess).finish_pipeline_run("run-1", "SUCCEEDED")
 
-    # 5. Gold Parquet export + label leakage check
-    exports = publish_gold_datasets(cfg=cfg, storage=storage, db=db, run_id="run-1")
-    export_map = {e.table_name: e for e in exports}
+    # 5. Immutable Gold Snapshot export + label leakage & contract check
+    snapshot = publish_gold_datasets(cfg=cfg, storage=storage, db=db, run_id="run-1")
+    assert snapshot.status == "COMMITTED"
+    export_map = {e.table_name: e for e in snapshot.tables}
     assert export_map["samples"].row_count == 9
     assert export_map["silver_artifacts"].row_count == 6
+    assert export_map["normalization_artifacts"].row_count == 1
     # Only clean non-leaking train/validation samples (2 train + 2 val = 4)
     assert export_map["training_ready_samples"].row_count == 4
+    # Held-out clean non-leaking test samples (test/good/000 + test/hole/000 = 2)
+    assert export_map["evaluation_samples"].row_count == 2
+    if bounded:
+        dataset = VistaMultimodalDataset(
+            snapshot_dir=Path(snapshot.local_snapshot_dir), local_bronze_root=tmp_path / "cold-bronze",
+            local_silver_root=tmp_path / "cold-silver", local_cache_dir=tmp_path / "cold-cache",
+            storage_backend=storage, category="cable_gland", partition="train", include_xyz=True,
+            hydrate_mode="sample", max_cache_gb=0.001,
+        )
+        item = dataset[0]
+        assert item.rgb.shape == item.xyz.shape == (24, 24, 3)
+        assert item.gt_mask is None
+        assert item.train_manifest_hash == qm.train_manifest_hash
+        assert len(list((tmp_path / "cold-bronze").rglob("*.tiff"))) == 1
 
     train_tbl = pq.read_table(export_map["training_ready_samples"].local_path)
     assert "defect_type" not in train_tbl.column_names
     assert "is_anomalous_benchmark" not in train_tbl.column_names
+    assert "z_mean_robust_z" not in train_tbl.column_names
+    assert set(train_tbl.column("partition").to_pylist()) == {"train", "validation"}
     assert set(train_tbl.column("split").to_pylist()).issubset({"train", "validation"})
 
-    # 6. dbt build + all 10 analytical SQL queries against DuckDB
-    dbt_res = run_dbt_build(cfg)
+    # 6. dbt build + all 16 analytical SQL queries against DuckDB
+    dbt_res = run_dbt_build(cfg, snapshot_dir=snapshot.local_snapshot_dir)
     assert dbt_res["returncode"] == 0
     sql_res = execute_analytical_sql_suite(cfg)
-    assert len(sql_res) == 10
+    assert len(sql_res) == 16
     assert len(sql_res["01_dataset_inventory.sql"].rows) == 3
+    assert "16_cross_category_organic_vs_manufactured.sql" in sql_res
 
     con = duckdb.connect(dbt_res["duckdb_path"], read_only=True)
     try:

@@ -17,5 +17,5 @@ INNER JOIN main.dim_sample s
     ON q.sample_pk = s.sample_pk
 WHERE q.geometry_outlier_flag = TRUE
    OR q.rgb_quality_outlier_flag = TRUE
-ORDER BY GREATEST(ABS(COALESCE(q.z_mean_robust_z, 0)), ABS(COALESCE(q.missing_ratio_robust_z, 0)), ABS(COALESCE(q.sharpness_robust_z, 0))) DESC
+ORDER BY GREATEST(ABS(COALESCE(q.z_mean_robust_z, 0)), ABS(COALESCE(q.missing_ratio_robust_z, 0)), ABS(COALESCE(q.sharpness_robust_z, 0))) DESC, q.sample_key ASC
 LIMIT 30;
