@@ -24,6 +24,7 @@ from vista.storage import (
     DiskBudgetExceededError,
     IndexedTarShard,
     LocalCacheBudgetManager,
+    LocalStorageBackend,
     RcloneStorageBackend,
     StorageAuthError,
     StorageConfigurationError,
@@ -36,7 +37,35 @@ from vista.storage import (
     classify_rclone_failure,
 )
 from vista.storage.base import RemoteObjectInfo
+from vista.storage.paths import BronzeImmutabilityError
 from vista.storage.recovery import safe_extract_tar_member
+
+
+def test_existing_bronze_without_md5_requires_content_readback(tmp_path: Path, monkeypatch) -> None:
+    backend = LocalStorageBackend(tmp_path / "remote")
+    local = tmp_path / "incoming.bin"
+    path = "bronze/mvtec_3d_ad/bagel/archives/example.tar.xz"
+    local.write_bytes(b"actual")
+    backend.upload_file(local, path)
+    monkeypatch.setattr(backend, "stat", lambda key: RemoteObjectInfo(key, 6, False))
+    assert not backend.upload_file(local, path)[1]
+    local.write_bytes(b"tamper")
+    with pytest.raises(BronzeImmutabilityError):
+        backend.upload_file(local, path)
+
+
+def test_live_reservation_survives_its_original_ttl(tmp_path: Path, monkeypatch) -> None:
+    manager = LocalCacheBudgetManager(
+        state_dir=tmp_path, managed_roots=(tmp_path,), max_cache_bytes=10_000, min_free_disk_bytes=0
+    )
+    with manager.reserve_space(6_000, label="live", ttl_s=1):
+        future = time.time() + 5
+        with monkeypatch.context() as clock:
+            clock.setattr("vista.storage.budget.time.time", lambda: future)
+            assert manager.active_reserved_bytes() == 6_000
+            with pytest.raises(DiskBudgetExceededError):
+                with manager.reserve_space(5_000, label="competing"):
+                    pytest.fail("Live reservations exceeded the cache capacity")
 
 
 def _make_rclone_backend(tmp_path: Path, max_retries: int = 3) -> RcloneStorageBackend:
@@ -340,15 +369,16 @@ def test_atomic_disk_budget_reservations_cross_process_contention_and_crash_reco
         json.dumps({"reservation_id": "dead", "pid": 99_999_999, "reserved_bytes": 9_500, "expires_at": None}),
         encoding="utf-8",
     )
-    # 5. Timeout recovery: expired reservation from live PID is automatically reclaimed
+    # 5. A reused PID is not the owner of a reservation from an earlier process.
     stale_expired = cache_root / ".reservations" / f"{os.getpid()}.expired00001.res.json"
     stale_expired.write_text(
         json.dumps(
             {
                 "reservation_id": "expired",
                 "pid": os.getpid(),
+                "owner_birth": "previous-process",
                 "reserved_bytes": 9_500,
-                "expires_at": time.time() - 5.0,
+                "expires_at": time.time() + 3600.0,
             }
         ),
         encoding="utf-8",

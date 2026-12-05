@@ -21,7 +21,7 @@ from vista.config import (
 )
 from vista.metadata.database import DatabaseSessionManager, create_db_engine, init_db
 from vista.metadata.models import MLNormalizedFeature, NormalizationArtifact
-from vista.metadata.repository import MetadataRepository
+from vista.metadata.repository import MetadataRepository, SourceIdentityError
 from vista.quality.extractor import extract_category_quality
 from vista.quality.normalization import (
     DataLeakageError,
@@ -52,6 +52,28 @@ def _write_pair(root: Path, rel_rgb: str, rel_xyz: str, fg_val: int, bg_val: int
     p_xyz = root / rel_xyz
     p_xyz.parent.mkdir(parents=True, exist_ok=True)
     tifffile.imwrite(str(p_xyz), xyz)
+
+
+@pytest.mark.parametrize("field,new", [
+    ("rgb_sha256", "c" * 64), ("xyz_sha256", "d" * 64),
+    ("bronze_archive_id", 2), ("split", "test"), ("defect_type", "cut"),
+    ("dataset_version", "2.0.0"),
+])
+def test_same_source_key_cannot_change_its_identity(tmp_path, field, new) -> None:
+    engine = create_db_engine(DatabaseConfig(url_override=f"sqlite:///{tmp_path / 'meta.sqlite'}"))
+    init_db(engine)
+    db = DatabaseSessionManager(engine)
+    sample = dict(sample_key="1.0.0:cable_gland:train:good:000", dataset_version="1.0.0",
+                  category_name="cable_gland", split="train", defect_type="good", sample_id="000",
+                  rgb_sha256="a" * 64, xyz_sha256="b" * 64, bronze_archive_id=1)
+    with db.session() as sess:
+        repo = MetadataRepository(sess)
+        recorded = repo.upsert_sample(**sample)
+        assert repo.upsert_sample(**sample).sample_pk == recorded.sample_pk
+        with pytest.raises(SourceIdentityError, match=field):
+            repo.upsert_sample(**{**sample, field: new})
+        assert getattr(recorded, field) == sample[field]
+    engine.dispose()
 
 
 def test_fit_train_only_rejects_validation_and_test_samples() -> None:
@@ -170,6 +192,30 @@ def test_training_normalization_is_strictly_invariant_to_test_data_changes(tmp_p
             repo.upsert_validation_result(
                 sample_pk=sv.sample_pk, run_id="r1", status="PASS", rgb_decoded=True, xyz_decoded=True
             )
+
+            # Decoding alone does not approve a record. Vary every excluded record.
+            for offset, issue in enumerate(("missing", "other_rules", "other_config", "quarantine",
+                                            "leak", "invalid_xyz", "missing_features")):
+                sid = str(990 + offset)
+                rel_r, rel_x = f"train/good/rgb/{sid}.png", f"train/good/xyz/{sid}.tiff"
+                if issue != "missing_features":
+                    _write_pair(cat_root, rel_r, rel_x, test_fg_val, 5, test_bg_drop)
+                if issue == "invalid_xyz":
+                    tifffile.imwrite(cat_root / rel_x, np.zeros((48, 48, 3), dtype=np.float32))
+                excluded = repo.upsert_sample(
+                    sample_key=f"1.0.0:cable_gland:train:good:{sid}", dataset_version="1.0.0",
+                    category_name="cable_gland", split="train", defect_type="good", sample_id=sid,
+                    rgb_relpath=rel_r, xyz_relpath=rel_x, rgb_sha256=f"{990 + offset:064d}",
+                    xyz_sha256=f"{980 + offset:064d}",
+                )
+                if issue != "missing":
+                    repo.upsert_validation_result(
+                        sample_pk=excluded.sample_pk, run_id="r1", rgb_decoded=True, xyz_decoded=True,
+                        status="QUARANTINE" if issue == "quarantine" else "PASS",
+                        is_cross_split_leak=issue == "leak",
+                        validation_version="other" if issue == "other_rules" else cfg.validation.rules_version,
+                        validation_config_hash="other" if issue == "other_config" else cfg.validation.config_hash,
+                    )
 
             # Test sample varies drastically between Scenario A and Scenario B!
             rel_tr = f"test/{test_defect}/rgb/000.png"

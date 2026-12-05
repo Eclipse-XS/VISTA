@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 import time
 import uuid
@@ -151,10 +152,8 @@ def interprocess_file_lock(lock_path: Path, *, timeout_s: float = 120.0, poll_s:
         if os.name == "nt":
             import msvcrt
 
-            fh.seek(0)
-            if lock_path.stat().st_size == 0:
-                fh.write(b"\0")
-                fh.flush()
+            # Windows can lock a byte beyond EOF. Writing to it before acquiring
+            # the lock races with a different worker that already owns the byte.
             while True:
                 try:
                     fh.seek(0)
@@ -290,6 +289,29 @@ class StorageBackend(ABC):
         targets `bronze/...`. Returns the number of local files submitted.
         """
 
+    def _readback_sha256(self, subpath: str, expected_size: int) -> str:
+        """Fallback for small objects on backends without a streaming checksum API."""
+        if expected_size > 8 * 1024**2:
+            raise StorageIntegrityError(
+                "Backend must support streaming SHA-256 readback for large objects",
+                operation="readback_sha256", path=subpath,
+            )
+        data = self.read_bytes(subpath, max_bytes=expected_size + 1)
+        if len(data) != expected_size:
+            raise StorageIntegrityError(
+                "Object size changed during checksum readback",
+                operation="readback_sha256", path=subpath,
+            )
+        return hashlib.sha256(data).hexdigest()
+
+    def matches_local_file(self, local_path: Path, info: RemoteObjectInfo, subpath: str) -> bool:
+        """Check object identity using trusted metadata or a bounded SHA-256 readback."""
+        if info.is_dir or info.size_bytes != local_path.stat().st_size:
+            return False
+        if info.md5 and re.fullmatch(r"[0-9a-fA-F]{32}", info.md5):
+            return md5_file(local_path) == info.md5.lower()
+        return sha256_file(local_path) == self._readback_sha256(subpath, info.size_bytes)
+
     def upload_file(
         self,
         local_path: Path,
@@ -310,12 +332,7 @@ class StorageBackend(ABC):
         existing = self.stat(normalized)
 
         if existing is not None and not existing.is_dir:
-            same_size = existing.size_bytes == local_size
-            same_md5 = True
-            if existing.md5:
-                same_md5 = existing.md5.lower() == md5_file(local_path).lower()
-
-            if same_size and same_md5:
+            if self.matches_local_file(local_path, existing, normalized):
                 return existing, False
 
             if is_bronze_path(normalized):
@@ -332,23 +349,20 @@ class StorageBackend(ABC):
         if is_bronze_path(normalized):
             overwrite = False
 
-        info = self._upload_file_impl(local_path, normalized, overwrite=overwrite)
-        if info.size_bytes != local_size:
+        try:
+            info = self._upload_file_impl(local_path, normalized, overwrite=overwrite)
+        except FileExistsError:
+            concurrent = self.stat(normalized)
+            if concurrent is not None and self.matches_local_file(local_path, concurrent, normalized):
+                return concurrent, False
+            raise
+        if not self.matches_local_file(local_path, info, normalized):
             raise StorageIntegrityError(
                 f"Upload verification failed for {normalized!r}: "
-                f"expected {local_size} bytes, remote reports {info.size_bytes} bytes",
+                f"content differs (expected {local_size} bytes, remote reports {info.size_bytes})",
                 operation="upload_file",
                 path=normalized,
             )
-        if info.md5:
-            local_md5 = md5_file(local_path).lower()
-            if info.md5.lower() != local_md5:
-                raise StorageIntegrityError(
-                    f"Upload MD5 verification failed for {normalized!r}: "
-                    f"expected {local_md5}, remote reports {info.md5}",
-                    operation="upload_file",
-                    path=normalized,
-                )
         return info, True
 
     def write_bytes(

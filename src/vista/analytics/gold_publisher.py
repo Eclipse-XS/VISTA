@@ -30,12 +30,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from vista.config import (
     VistaConfig,
@@ -51,7 +50,7 @@ from vista.contracts.schemas import (
 )
 from vista.ingestion.catalog import OFFICIAL_CATEGORIES
 from vista.logging import get_logger
-from vista.metadata.database import DatabaseSessionManager
+from vista.metadata.database import DatabaseSessionManager, acquire_postgres_transaction_lock
 from vista.metadata.models import (
     ArtifactLineage,
     BronzeArchive,
@@ -72,12 +71,11 @@ from vista.metadata.repository import (
     SnapshotIntegrityError,
 )
 from vista.quality.foreground import FG_METHOD_VERSION
-from vista.quality.normalization import NORM_VERSION
+from vista.quality.normalization import NORM_VERSION, compute_train_manifest_hash
 from vista.storage.base import (
     StorageBackend,
     atomic_temp_path,
     interprocess_file_lock,
-    md5_file,
     sha256_file,
 )
 from vista.storage.paths import (
@@ -87,6 +85,7 @@ from vista.storage.paths import (
     gold_snapshot_prefix,
     silver_category_prefix,
 )
+from vista.validation.rules import is_ml_eligible_validation, quality_supports_ml
 from vista.validation.validator import VALIDATION_VERSION
 
 log = get_logger(__name__)
@@ -158,18 +157,6 @@ class GoldSnapshotReconciliationResult:
     db_reconciled: bool
     latest_pointer_updated: bool
     verified_tables: int
-
-
-def _pg_advisory_lock_key(name: str) -> int:
-    digest = hashlib.sha256(name.encode("utf-8")).digest()
-    val = int.from_bytes(digest[:8], "big", signed=True)
-    return val
-
-
-def _acquire_pg_xact_lock(sess: Any, name: str) -> None:
-    bind = sess.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        sess.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _pg_advisory_lock_key(name)})
 
 
 def _parse_iso_dt(raw: str | None) -> datetime | None:
@@ -411,48 +398,22 @@ def _verify_remote_staged_artifacts(
     upload may leave already-existing remote objects that --ignore-existing
     will skip on retry; never publish a manifest over unverified remote data.
     """
-    with TemporaryDirectory(prefix="vista-remote-verify-", dir=staged_dir.parent) as tmp:
-        verify_dir = Path(tmp)
-        for local_file in sorted(staged_dir.iterdir()):
-            if not local_file.is_file() or local_file.name == "manifest.json":
-                continue
-
-            remote_path = gold_snapshot_file_path(snapshot_id, local_file.name)
-            info = None
-            for attempt in range(3):
-                info = storage.stat(remote_path)
-                if info is not None:
-                    break
-                if attempt < 2:
-                    time.sleep(attempt + 1)
-
-            if info is None or info.is_dir or info.size_bytes != local_file.stat().st_size:
-                raise SnapshotImmutabilityError(
-                    f"Remote precommit integrity failure for {remote_path!r}: "
-                    "missing object, directory, or incorrect size"
-                )
-
-            if info.md5:
-                if info.md5.lower() != md5_file(local_file).lower():
-                    raise SnapshotImmutabilityError(
-                        f"Remote precommit MD5 mismatch for {remote_path!r}; "
-                        "refusing COMMITTED manifest publication"
-                    )
-            else:
-                # Some S3-compatible remotes do not expose a reliable MD5.
-                # Download to a bounded temporary file and compare SHA-256.
-                downloaded = verify_dir / local_file.name
-                try:
-                    storage.download_file(remote_path, downloaded, skip_if_exists=False)
-                except Exception as exc:
-                    raise SnapshotImmutabilityError(
-                        f"Remote precommit read-back failed for {remote_path!r}"
-                    ) from exc
-                if sha256_file(downloaded) != sha256_file(local_file):
-                    raise SnapshotImmutabilityError(
-                        f"Remote precommit SHA-256 mismatch for {remote_path!r}; "
-                        "refusing COMMITTED manifest publication"
-                    )
+    for local_file in sorted(staged_dir.iterdir()):
+        if not local_file.is_file() or local_file.name == "manifest.json":
+            continue
+        remote_path = gold_snapshot_file_path(snapshot_id, local_file.name)
+        info = None
+        for attempt in range(3):
+            info = storage.stat(remote_path)
+            if info is not None:
+                break
+            if attempt < 2:
+                time.sleep(attempt + 1)
+        if info is None or not storage.matches_local_file(local_file, info, remote_path):
+            raise SnapshotImmutabilityError(
+                f"Remote precommit integrity failure for {remote_path!r}; "
+                "refusing COMMITTED manifest publication"
+            )
 
 
 def _verify_remote_committed_snapshot(
@@ -649,36 +610,21 @@ def _verify_remote_matches_local_committed(
         raise SnapshotIntegrityError(
             f"Committed snapshot {snapshot_id!r} remote manifest missing or size mismatch at {manifest_rel!r}"
         )
-    if manifest_info.md5:
-        if manifest_info.md5.lower() != md5_file(manifest_local).lower():
-            raise SnapshotIntegrityError(
-                f"Committed snapshot {snapshot_id!r} remote manifest MD5 mismatch at {manifest_rel!r}"
-            )
-    else:
-        raw = storage.read_bytes(manifest_rel)
-        if hashlib.sha256(raw).hexdigest() != expected_manifest_sha256:
-            raise SnapshotIntegrityError(
-                f"Committed snapshot {snapshot_id!r} remote manifest SHA-256 mismatch at {manifest_rel!r}"
-            )
+    if not storage.matches_local_file(manifest_local, manifest_info, manifest_rel):
+        raise SnapshotIntegrityError(
+            f"Committed snapshot {snapshot_id!r} remote manifest checksum mismatch at {manifest_rel!r}"
+        )
 
     manifest = json.loads(manifest_local.read_text(encoding="utf-8"))
-    for table_name, meta in sorted((manifest.get("artifacts") or {}).items()):
-        art_rel = gold_snapshot_file_path(snapshot_id, f"{table_name}.parquet")
+    names = ["schemas.json", *(f"{name}.parquet" for name in sorted(manifest["artifacts"]))]
+    for name in names:
+        art_rel = gold_snapshot_file_path(snapshot_id, name)
         art_info = storage.stat(art_rel)
-        art_local = local_snapshot_dir / f"{table_name}.parquet"
-        if (
-            art_info is None
-            or art_info.is_dir
-            or art_info.size_bytes != int(meta["size_bytes"])
-        ):
+        art_local = local_snapshot_dir / name
+        if art_info is None or not storage.matches_local_file(art_local, art_info, art_rel):
             raise SnapshotIntegrityError(
-                f"Committed snapshot {snapshot_id!r} remote artifact missing or size mismatch at {art_rel!r}"
+                f"Committed snapshot {snapshot_id!r} remote artifact checksum mismatch at {art_rel!r}"
             )
-        if art_info.md5 and art_local.is_file():
-            if art_info.md5.lower() != md5_file(art_local).lower():
-                raise SnapshotIntegrityError(
-                    f"Committed snapshot {snapshot_id!r} remote artifact MD5 mismatch at {art_rel!r}"
-                )
 
 
 def _reconcile_gold_snapshot_unlocked(
@@ -772,7 +718,7 @@ def _reconcile_gold_snapshot_unlocked(
         artifacts = manifest.get("artifacts") or {}
         db_reconciled = db_status != "COMMITTED"
         with db.session() as sess:
-            _acquire_pg_xact_lock(sess, f"vista:gold:{snapshot_id}")
+            acquire_postgres_transaction_lock(sess, f"vista:gold:{snapshot_id}")
             repo = MetadataRepository(sess)
             prov = manifest.get("provenance") or {}
             repo.reconcile_commit_snapshot(
@@ -885,7 +831,7 @@ def _reconcile_gold_snapshot_unlocked(
         artifacts = manifest.get("artifacts") or {}
         db_reconciled = db_status != "COMMITTED"
         with db.session() as sess:
-            _acquire_pg_xact_lock(sess, f"vista:gold:{snapshot_id}")
+            acquire_postgres_transaction_lock(sess, f"vista:gold:{snapshot_id}")
             repo = MetadataRepository(sess)
             repo.reconcile_commit_snapshot(
                 snapshot_id=snapshot_id,
@@ -996,7 +942,8 @@ def reconcile_gold_snapshot(
     """Idempotently reconcile PostgreSQL, local filesystem, and remote storage for one Gold snapshot."""
     gold_root = cfg.local_gold_dir / "mvtec_3d_ad"
     gold_root.mkdir(parents=True, exist_ok=True)
-    with interprocess_file_lock(_snapshot_lock_path(gold_root, snapshot_id)):
+    with interprocess_file_lock(_snapshot_lock_path(gold_root, snapshot_id)), db.session() as publication:
+        acquire_postgres_transaction_lock(publication, "vista:gold:publication")
         return _reconcile_gold_snapshot_unlocked(
             cfg=cfg,
             storage=storage,
@@ -1480,7 +1427,7 @@ def publish_gold_datasets(
             sa_row = sil_by_pk.get(s.sample_pk)
             qm = qual_by_pk.get(s.sample_pk)
             nf = ml_norm_by_pk.get(s.sample_pk)
-            if vr is None or vr.status not in ("PASS", "WARN") or vr.is_cross_split_leak:
+            if not is_ml_eligible_validation(vr):
                 continue
             if sa_row is None or sa_row.status != "SUCCEEDED":
                 continue
@@ -1592,7 +1539,20 @@ def publish_gold_datasets(
             eligible = {row["sample_pk"] for row in (*train_rows, *eval_rows)}
             expected_eligible = {
                 pk for pk, row in val_by_pk.items()
-                if row.status in ("PASS", "WARN") and not row.is_cross_split_leak
+                if is_ml_eligible_validation(row)
+            }
+            scoped_train = {}
+            for row in train_rows:
+                if row["partition"] == "train":
+                    scoped_train.setdefault(row["category_name"], []).append({
+                        "sample_key": row["sample_key"], "split": "train",
+                        "rgb_sha256": row["rgb_sha256"], "xyz_sha256": row["xyz_sha256"],
+                    })
+            norm_mismatch = {
+                cat for cat, records in scoped_train.items()
+                if cat not in norm_art_by_cat
+                or norm_art_by_cat[cat].train_sample_count != len(records)
+                or norm_art_by_cat[cat].train_manifest_hash != compute_train_manifest_hash(records)
             }
             if (
                 set(scoped_categories) != official
@@ -1602,8 +1562,17 @@ def publish_gold_datasets(
                 or set(norm_art_by_cat) != official
                 or partitions != expected_partitions
                 or eligible != expected_eligible
+                or norm_mismatch
                 or {shard["relative_path"] for shard in silver_shards} != set(referenced_shards)
                 or not eligible <= set(qual_by_pk) & set(ml_norm_by_pk)
+                or any(
+                    not quality_supports_ml(qual_by_pk[pk].valid_point_ratio, qual_by_pk[pk].rgb_brightness_mean)
+                    or ml_norm_by_pk[pk].train_manifest_hash !=
+                    norm_art_by_cat[ml_norm_by_pk[pk].category_name].train_manifest_hash
+                    or ml_norm_by_pk[pk].norm_artifact_id !=
+                    norm_art_by_cat[ml_norm_by_pk[pk].category_name].norm_artifact_id
+                    for pk in eligible
+                )
                 or any(
                     not row["bronze_archive_relpath"] or not row["silver_shard_relpath"]
                     or not row["train_manifest_hash"]
@@ -1670,7 +1639,8 @@ def publish_gold_datasets(
             tables=reused_tables,
         )
 
-    with interprocess_file_lock(_snapshot_lock_path(gold_root, snapshot_id)):
+    with interprocess_file_lock(_snapshot_lock_path(gold_root, snapshot_id)), db.session() as publication:
+        acquire_postgres_transaction_lock(publication, "vista:gold:publication")
         with db.session() as sess:
             existing_snap = MetadataRepository(sess).get_snapshot(snapshot_id)
 
@@ -1783,7 +1753,7 @@ def publish_gold_datasets(
         }
 
         with db.session() as sess:
-            _acquire_pg_xact_lock(sess, f"vista:gold:{snapshot_id}")
+            acquire_postgres_transaction_lock(sess, f"vista:gold:{snapshot_id}")
             MetadataRepository(sess).create_or_reuse_staged_snapshot(
                 snapshot_id=snapshot_id,
                 dataset_version=cfg.dataset_version,
@@ -1962,7 +1932,7 @@ def publish_gold_datasets(
 
             # Persist committed snapshot & GoldExport rows in one PostgreSQL transaction
             with db.session() as sess:
-                _acquire_pg_xact_lock(sess, f"vista:gold:{snapshot_id}")
+                acquire_postgres_transaction_lock(sess, f"vista:gold:{snapshot_id}")
                 repo = MetadataRepository(sess)
                 repo.commit_snapshot(
                     snapshot_id,

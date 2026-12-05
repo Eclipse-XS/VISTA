@@ -83,7 +83,9 @@ STAGED  ──►  REMOTE_ARTIFACTS_VERIFIED  ──►  REMOTE_COMMITTED  ─�
 
 - `backup_manifest.json` contains **zero passwords, tokens, or DSNs** (`_assert_no_secrets_in_text()` fails closed with `BackupSecurityError` if any credential pattern appears). `PGPASSWORD` is passed strictly via subprocess environment.
 - **Transport vs At-Rest Encryption:** HTTPS upload to Google Drive or S3 protects bytes **in transit only** and is **NOT** confidential client-side at-rest encryption. Restrict local backup directories to owner-only permissions (`0700`/`0600`), and encrypt dumps client-side with `age` or `gpg` before uploading to shared or third-party cloud storage whenever operational metadata is sensitive.
-- `prune_local_backups(output_root, keep_last=5)` prunes only older verified `pg_backup_v1` directories inside the local backup root and never modifies remote backups or committed Gold snapshots.
+- The backup holds one exported PostgreSQL snapshot for `pg_dump --snapshot` and the manifest queries. The manifest records exact VISTA table counts, migration IDs and the committed Gold IDs and manifest digests from that snapshot.
+- After a restore with exact count, schema and registration checks, VISTA records a receipt bound to the backup manifest and dump digests. Local retention keeps the newest structurally valid archives and the newest restore-verified archive. Without a valid restore receipt it preserves every backup. Unreadable archives, linked directories and remote backups stay outside automated pruning.
+- Use `backup_mlflow_sqlite(source, destination)` from `vista.analytics.mlflow_hook` to back up a local SQLite tracking store, including the store mounted by the optional server. It uses SQLite's online backup API and runs an integrity check. Retain the MLflow artifact root separately and restore to a new SQLite path before starting a server that uses the recovered state.
 
 ### Step-by-Step Backup & Full Host Recovery Procedure
 

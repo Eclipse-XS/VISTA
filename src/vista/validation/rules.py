@@ -2,14 +2,38 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 import tifffile
 
 from vista.config import ValidationConfig
+
+if TYPE_CHECKING:
+    from vista.metadata.models import ValidationResult
+
+ELIGIBLE_TRAIN_STATUSES = ("PASS", "WARN")
+
+
+def is_ml_eligible_validation(row: ValidationResult | None) -> bool:
+    """Evaluate an explicit, already version-scoped validation record."""
+    return bool(
+        row is not None
+        and row.status in ELIGIBLE_TRAIN_STATUSES
+        and row.rgb_decoded
+        and row.xyz_decoded
+        and not row.is_cross_split_leak
+        and (row.valid_3d_ratio is None or 0 < row.valid_3d_ratio <= 1)
+    )
+
+
+def quality_supports_ml(valid_ratio: float | None, brightness: float | None) -> bool:
+    """Require interpretable geometric and photometric support for ML features."""
+    return valid_ratio is not None and 0 < valid_ratio <= 1 and brightness is not None and math.isfinite(brightness)
 
 
 @dataclass

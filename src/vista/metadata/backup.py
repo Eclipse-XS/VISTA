@@ -19,17 +19,20 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from sqlalchemy import select, text
 from sqlalchemy.engine.url import make_url
+from sqlalchemy.orm import Session
 
 from vista.analytics.gold_publisher import (
     reconcile_all_gold_snapshots,
@@ -42,7 +45,6 @@ from vista.config import (
 )
 from vista.contracts.schemas import verify_snapshot_directory
 from vista.metadata.database import (
-    SCHEMA_VERSION,
     DatabaseSessionManager,
     create_db_engine,
     verify_schema_migrations,
@@ -50,6 +52,8 @@ from vista.metadata.database import (
 from vista.metadata.models import Base, GoldSnapshot
 from vista.storage.base import (
     StorageBackend,
+    atomic_temp_path,
+    interprocess_file_lock,
     md5_file,
     sha256_file,
 )
@@ -58,6 +62,7 @@ from vista.storage.paths import postgres_backup_file_path, postgres_backup_prefi
 BACKUP_FORMAT_VERSION = "pg_backup_v1"
 DUMP_FILENAME = "vista_metadata.dump"
 MANIFEST_FILENAME = "backup_manifest.json"
+RESTORE_RECEIPT_FILENAME = "restore_verified.json"
 _BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -220,58 +225,65 @@ def _run_pg_version(binary: str) -> str:
     return (res.stdout or res.stderr).strip()
 
 
-def _query_consistent_metadata_summary(
-    db_cfg: DatabaseConfig,
-) -> tuple[dict[str, int], list[str], str, list[str], str]:
-    """Read table row counts, committed snapshots, and schema versions in one REPEATABLE READ snapshot."""
+@contextmanager
+def _metadata_snapshot(db_cfg: DatabaseConfig) -> Iterator[Session]:
     engine = create_db_engine(db_cfg)
     try:
-        db = DatabaseSessionManager(engine)
-        table_names = sorted(Base.metadata.tables.keys())
-        row_counts: dict[str, int] = {}
-        with db.read_only_snapshot_session() as sess:
-            pg_server_version = str(sess.execute(text("SHOW server_version")).scalar_one())
-            existing_tables = {
-                str(r[0])
-                for r in sess.execute(
-                    text(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'public'"
-                    )
-                ).all()
-            }
-            for tname in table_names:
-                if tname in existing_tables:
-                    cnt = int(sess.execute(text(f'SELECT COUNT(*) FROM "{tname}"')).scalar_one())
-                    row_counts[tname] = cnt
-                else:
-                    row_counts[tname] = 0
-
-            committed_ids: list[str] = []
-            if "gold_snapshots" in existing_tables:
-                committed_ids = sorted(
-                    str(sid)
-                    for sid in sess.execute(
-                        select(GoldSnapshot.snapshot_id).where(GoldSnapshot.status == "COMMITTED")
-                    )
-                    .scalars()
-                    .all()
-                )
-
-            applied_migrations: list[str] = []
-            schema_version = SCHEMA_VERSION
-            if "schema_migrations" in existing_tables:
-                applied_migrations = [
-                    str(r[0])
-                    for r in sess.execute(
-                        text("SELECT migration_id FROM schema_migrations ORDER BY applied_at ASC, migration_id ASC")
-                    ).all()
-                ]
-                if applied_migrations:
-                    schema_version = applied_migrations[-1]
-        return row_counts, committed_ids, schema_version, applied_migrations, pg_server_version
+        with DatabaseSessionManager(engine).read_only_snapshot_session() as sess:
+            yield sess
     finally:
         engine.dispose()
+
+
+def _metadata_summary(sess: Session) -> tuple[dict[str, int], dict[str, str], str, list[str], str]:
+    """Read the declared VISTA metadata tables in the caller's pinned snapshot."""
+    pg_server_version = str(sess.execute(text("SHOW server_version")).scalar_one())
+    existing_tables = set(sess.execute(text(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+    )).scalars())
+    row_counts = {
+        name: int(sess.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar_one())
+        for name in sorted(Base.metadata.tables.keys() & existing_tables)
+    }
+    committed = {}
+    if "gold_snapshots" in existing_tables:
+        committed = dict(sess.execute(
+            select(GoldSnapshot.snapshot_id, GoldSnapshot.manifest_sha256)
+            .where(GoldSnapshot.status == "COMMITTED")
+            .order_by(GoldSnapshot.snapshot_id)
+        ).tuples().all())
+    applied = []
+    if "schema_migrations" in existing_tables:
+        applied = list(sess.execute(text(
+            "SELECT migration_id FROM schema_migrations ORDER BY applied_at ASC, migration_id ASC"
+        )).scalars())
+    return row_counts, committed, applied[-1] if applied else "unversioned", applied, pg_server_version
+
+
+def _is_link_or_reparse_point(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _restore_receipt_digest(backup_dir: Path) -> str:
+    return sha256_file(backup_dir / MANIFEST_FILENAME)
+
+
+def _has_restore_receipt(backup_dir: Path, verification: BackupVerificationResult) -> bool:
+    receipt = backup_dir / RESTORE_RECEIPT_FILENAME
+    try:
+        if _is_link_or_reparse_point(receipt):
+            return False
+        value = json.loads(receipt.read_text(encoding="utf-8"))
+        return value == {
+            "backup_id": verification.backup_id,
+            "manifest_sha256": _restore_receipt_digest(backup_dir),
+            "dump_sha256": verification.dump_sha256,
+        }
+    except (OSError, ValueError):
+        return False
 
 
 def prune_local_backups(
@@ -280,40 +292,39 @@ def prune_local_backups(
     keep_last: int = 5,
     protect_backup_ids: set[str] | None = None,
 ) -> list[str]:
-    """Safely prune older local backup directories beyond `keep_last`.
-
-    Only removes subdirectories inside `output_root` that contain `backup_manifest.json`
-    with `backup_format_version == "pg_backup_v1"`. Never touches remote storage, Gold snapshots,
-    or protected backup IDs.
-    """
-    if keep_last <= 0 or not output_root.is_dir():
+    """Retain the newest valid archives and the newest verified restore, when available."""
+    if keep_last <= 0 or not output_root.is_dir() or _is_link_or_reparse_point(output_root):
         return []
-    protected = set(protect_backup_ids or ())
-    discovered: list[tuple[str, str, Path]] = []
-    for entry in output_root.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        mf = entry / MANIFEST_FILENAME
-        if not mf.is_file():
-            continue
-        try:
-            data = json.loads(mf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if data.get("backup_format_version") != BACKUP_FORMAT_VERSION:
-            continue
-        bid = str(data.get("backup_id", entry.name))
-        created = str(data.get("created_at_utc", ""))
-        discovered.append((created, bid, entry))
+    root = output_root.resolve()
+    with interprocess_file_lock(root / ".retention.lock"):
+        discovered: list[tuple[datetime, str, Path, bool]] = []
+        for entry in root.iterdir():
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            try:
+                if _is_link_or_reparse_point(entry) or entry.resolve().parent != root:
+                    continue
+                verification = verify_database_backup(entry)
+                data = json.loads((entry / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+                created = datetime.fromisoformat(data["created_at_utc"])
+                if verification.backup_id == entry.name and created.utcoffset() is not None:
+                    discovered.append((
+                        created, entry.name, entry, _has_restore_receipt(entry, verification),
+                    ))
+            except (DatabaseBackupError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+                continue
 
-    discovered.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    pruned: list[str] = []
-    for _created, bid, path in discovered[keep_last:]:
-        if bid in protected:
-            continue
-        shutil.rmtree(path)
-        pruned.append(bid)
-    return pruned
+        discovered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        last_good = next((bid for _, bid, _, restored in discovered if restored), None)
+        if last_good is None:
+            return []
+        protected = {last_good, *(protect_backup_ids or ())}
+        pruned = []
+        for _, bid, path, _ in discovered[keep_last:]:
+            if bid not in protected and path.resolve().parent == root and not _is_link_or_reparse_point(path):
+                shutil.rmtree(path)
+                pruned.append(bid)
+        return pruned
 
 
 def create_database_backup(
@@ -362,27 +373,28 @@ def create_database_backup(
             "--file",
             str(dump_path),
         ]
-        res = subprocess.run(
-            cmd,
-            env=_pg_subprocess_env(password),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
-        if res.returncode != 0:
-            raise DatabaseBackupError(
-                f"pg_dump failed (exit={res.returncode}): {(res.stderr or res.stdout).strip()}"
+        with _metadata_snapshot(db_cfg) as sess:
+            snapshot_id = sess.execute(text("SELECT pg_export_snapshot()")).scalar_one()
+            res = subprocess.run(
+                [*cmd, "--snapshot", snapshot_id],
+                env=_pg_subprocess_env(password),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
             )
-        if not dump_path.is_file() or dump_path.stat().st_size == 0:
-            raise BackupIntegrityError(f"pg_dump produced missing or empty dump file: {dump_path}")
-
-        (
-            table_row_counts,
-            committed_snapshot_ids,
-            schema_version,
-            applied_migrations,
-            pg_server_version,
-        ) = _query_consistent_metadata_summary(db_cfg)
+            if res.returncode != 0:
+                raise DatabaseBackupError(
+                    f"pg_dump failed (exit={res.returncode}): {(res.stderr or res.stdout).strip()}"
+                )
+            if not dump_path.is_file() or dump_path.stat().st_size == 0:
+                raise BackupIntegrityError(f"pg_dump produced missing or empty dump file: {dump_path}")
+            (
+                table_row_counts,
+                committed_snapshots,
+                schema_version,
+                applied_migrations,
+                pg_server_version,
+            ) = _metadata_summary(sess)
 
         dump_size_bytes = dump_path.stat().st_size
         dump_sha256 = sha256_file(dump_path)
@@ -404,7 +416,9 @@ def create_database_backup(
             "dump_sha256": dump_sha256,
             "dump_md5": dump_md5,
             "table_row_counts": table_row_counts,
-            "committed_snapshot_ids": committed_snapshot_ids,
+            "committed_snapshot_ids": list(committed_snapshots),
+            "committed_snapshot_manifest_sha256": committed_snapshots,
+            "metadata_snapshot_method": "postgresql_exported_snapshot",
             "source_environment": {
                 "database_name": database,
                 "host": host,
@@ -502,7 +516,7 @@ def create_database_backup(
         dump_sha256=dump_sha256,
         dump_md5=dump_md5,
         table_row_counts=table_row_counts,
-        committed_snapshot_ids=committed_snapshot_ids,
+        committed_snapshot_ids=list(committed_snapshots),
         encryption_status="unencrypted_pg_custom_archive",
         remote_prefix=remote_prefix,
         pruned_backup_ids=pruned,
@@ -517,7 +531,7 @@ def verify_database_backup(
 ) -> BackupVerificationResult:
     """Verify backup manifest hygiene, dump checksums/size, and `pg_restore --list` readability."""
     manifest_path = backup_dir / MANIFEST_FILENAME
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or _is_link_or_reparse_point(manifest_path):
         raise BackupIntegrityError(f"Backup manifest missing: {manifest_path}")
 
     manifest_text = manifest_path.read_text(encoding="utf-8")
@@ -542,7 +556,7 @@ def verify_database_backup(
     if "/" in dump_filename or "\\" in dump_filename or dump_filename in (".", ".."):
         raise BackupIntegrityError(f"Unsafe dump_filename in manifest: {dump_filename!r}")
     dump_path = backup_dir / dump_filename
-    if not dump_path.is_file():
+    if not dump_path.is_file() or _is_link_or_reparse_point(dump_path):
         raise BackupIntegrityError(f"Backup dump file missing: {dump_path}")
 
     issues: list[str] = []
@@ -733,19 +747,21 @@ def restore_database_backup(
     engine = create_db_engine(target_db_cfg)
     try:
         verify_schema_migrations(engine)
-        (
-            restored_counts,
-            restored_committed,
-            restored_schema_version,
-            _applied,
-            _pg_ver,
-        ) = _query_consistent_metadata_summary(target_db_cfg)
+        with DatabaseSessionManager(engine).read_only_snapshot_session() as sess:
+            (
+                restored_counts,
+                restored_committed,
+                restored_schema_version,
+                restored_applied,
+                _pg_ver,
+            ) = _metadata_summary(sess)
     finally:
         engine.dispose()
 
     if verify_row_counts:
         mismatches: list[str] = []
-        for tname, expected_cnt in verification.table_row_counts.items():
+        for tname in sorted(verification.table_row_counts.keys() | restored_counts.keys()):
+            expected_cnt = verification.table_row_counts.get(tname)
             actual_cnt = restored_counts.get(tname)
             if actual_cnt != expected_cnt:
                 mismatches.append(f"{tname}: expected={expected_cnt} != actual={actual_cnt}")
@@ -755,11 +771,27 @@ def restore_database_backup(
                 + "; ".join(mismatches)
             )
 
-    missing_snaps = sorted(set(verification.committed_snapshot_ids) - set(restored_committed))
-    if missing_snaps:
-        raise BackupIntegrityError(
-            f"Restored PostgreSQL is missing committed GoldSnapshot rows: {missing_snaps}"
-        )
+    if set(verification.committed_snapshot_ids) != set(restored_committed):
+        raise BackupIntegrityError("Restored committed snapshot identities differ from the manifest")
+    if "committed_snapshot_manifest_sha256" in manifest and manifest["committed_snapshot_manifest_sha256"] != restored_committed:
+        raise BackupIntegrityError("Restored committed snapshot manifest digests differ from the backup manifest")
+    if restored_schema_version != verification.schema_version or (
+        "applied_migrations" in manifest and manifest["applied_migrations"] != restored_applied
+    ):
+        raise BackupIntegrityError("Restored schema and migration identities differ from the backup manifest")
+
+    if verify_row_counts:
+        receipt = backup_dir / RESTORE_RECEIPT_FILENAME
+        pending = atomic_temp_path(receipt)
+        try:
+            pending.write_text(json.dumps({
+                "backup_id": verification.backup_id,
+                "manifest_sha256": _restore_receipt_digest(backup_dir),
+                "dump_sha256": verification.dump_sha256,
+            }, sort_keys=True), encoding="utf-8")
+            pending.replace(receipt)
+        finally:
+            pending.unlink(missing_ok=True)
 
     return DatabaseRestoreResult(
         backup_id=verification.backup_id,
@@ -769,7 +801,7 @@ def restore_database_backup(
         schema_version=restored_schema_version,
         restored_table_row_counts=restored_counts,
         schema_migrations_verified=True,
-        committed_snapshot_ids=restored_committed,
+        committed_snapshot_ids=list(restored_committed),
         duration_seconds=duration_seconds,
     )
 

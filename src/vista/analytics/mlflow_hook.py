@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import nullcontext
+import sqlite3
+import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,7 @@ import httpx
 from vista.analytics.gold_publisher import GoldSnapshotPublishResult
 from vista.config import VistaConfig
 from vista.logging import get_logger
-from vista.storage.base import interprocess_file_lock
+from vista.storage.base import atomic_temp_path, interprocess_file_lock
 
 log = get_logger(__name__)
 
@@ -47,6 +49,26 @@ def _sqlite_path_from_uri(uri: str) -> Path | None:
     if not raw or raw == ":memory:":
         return None
     return Path(raw).resolve()
+
+
+def backup_mlflow_sqlite(source: Path, destination: Path) -> Path:
+    """Copy a consistent committed SQLite tracking state, including WAL commits."""
+    source = source.resolve(strict=True)
+    destination = destination.absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    pending = atomic_temp_path(destination)
+    try:
+        with (
+            closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original,
+            closing(sqlite3.connect(pending)) as backup,
+        ):
+            original.backup(backup)
+            if backup.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise MLflowTrackingError("SQLite tracking backup failed its integrity check")
+        os.link(pending, destination)
+    finally:
+        pending.unlink(missing_ok=True)
+    return destination
 
 
 def detect_active_mlflow_server(port: int, *, host: str = "127.0.0.1", timeout_s: float = 0.35) -> bool:
@@ -147,65 +169,74 @@ def log_gold_snapshot_to_mlflow(
 
         code_prov, contract_ver = _read_snapshot_provenance(snapshot)
         with lock_ctx:
-            mlflow.set_tracking_uri(cfg.mlflow_tracking_uri)
-            mlflow.set_experiment(cfg.mlflow_experiment)
-
-            with mlflow.start_run(run_name=f"de_{category}_{snapshot.snapshot_id}") as ml_run:
-                mlflow.set_tags(
-                    {
-                        "vista.phase": "data_engineering",
-                        "vista.pipeline_run_id": run_id,
-                        "vista.category": category,
-                        "vista.dataset_name": cfg.dataset_name,
-                        "vista.dataset_version": cfg.dataset_version,
-                        "vista.contract_version": contract_ver,
-                        "vista.code_provenance": code_prov,
-                        "vista.mlflow_mode": cfg.mlflow_mode,
-                        "vista.snapshot_id": snapshot.snapshot_id,
-                        "vista.snapshot_status": snapshot.status,
-                        "vista.snapshot_reused_existing": str(snapshot.reused_existing).lower(),
-                        "vista.snapshot_data_digest": snapshot.data_content_digest,
-                        "vista.snapshot_remote_prefix": snapshot.remote_prefix_uri,
-                        "vista.snapshot_manifest_uri": snapshot.manifest_remote_uri,
-                        "vista.snapshot_manifest_sha256": snapshot.manifest_sha256,
-                        "vista.train_manifest_hashes": json.dumps(
-                            snapshot.train_manifest_hashes, sort_keys=True
-                        ),
-                        "vista.storage_backend": cfg.storage.backend,
-                        "vista.storage_workspace": cfg.storage.remote_uri,
-                    }
+            client = mlflow.tracking.MlflowClient(tracking_uri=cfg.mlflow_tracking_uri)
+            experiment = client.get_experiment_by_name(cfg.mlflow_experiment)
+            if experiment is None:
+                try:
+                    experiment_id = client.create_experiment(cfg.mlflow_experiment)
+                except mlflow.exceptions.MlflowException as exc:
+                    if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+                        raise
+                    experiment = client.get_experiment_by_name(cfg.mlflow_experiment)
+                    if experiment is None:
+                        raise
+                    experiment_id = experiment.experiment_id
+            else:
+                experiment_id = experiment.experiment_id
+            tags = {
+                "vista.phase": "data_engineering",
+                "vista.pipeline_run_id": run_id,
+                "vista.category": category,
+                "vista.dataset_name": cfg.dataset_name,
+                "vista.dataset_version": cfg.dataset_version,
+                "vista.contract_version": contract_ver,
+                "vista.code_provenance": code_prov,
+                "vista.mlflow_mode": cfg.mlflow_mode,
+                "vista.snapshot_id": snapshot.snapshot_id,
+                "vista.snapshot_status": snapshot.status,
+                "vista.snapshot_reused_existing": str(snapshot.reused_existing).lower(),
+                "vista.snapshot_data_digest": snapshot.data_content_digest,
+                "vista.snapshot_remote_prefix": snapshot.remote_prefix_uri,
+                "vista.snapshot_manifest_uri": snapshot.manifest_remote_uri,
+                "vista.snapshot_manifest_sha256": snapshot.manifest_sha256,
+                "vista.train_manifest_hashes": json.dumps(snapshot.train_manifest_hashes, sort_keys=True),
+                "vista.storage_backend": cfg.storage.backend,
+                "vista.storage_workspace": cfg.storage.remote_uri,
+            }
+            params = {
+                "snapshot_id": snapshot.snapshot_id,
+                "contract_version": contract_ver,
+                "code_provenance": code_prov,
+                "preprocessing_version": cfg.preprocessing.version,
+                "preprocessing_config_hash": cfg.preprocessing.config_hash,
+                "normal_max_step_meters": cfg.preprocessing.normal_max_step_meters,
+                "zero_depth_epsilon": cfg.preprocessing.zero_depth_epsilon,
+            }
+            metrics = {f"gold_rows.{exp.table_name}": float(exp.row_count) for exp in snapshot.tables}
+            metrics.update({name: float(value) for name, value in (extra_metrics or {}).items()})
+            for export in snapshot.tables:
+                tags[f"gold_uri.{export.table_name}"] = export.remote_uri
+                tags[f"gold_sha256.{export.table_name}"] = export.sha256
+            mlflow_run_id = client.create_run(
+                experiment_id, tags=tags, run_name=f"de_{category}_{snapshot.snapshot_id}"
+            ).info.run_id
+            try:
+                timestamp = int(time.time() * 1000)
+                client.log_batch(
+                    mlflow_run_id,
+                    metrics=[mlflow.entities.Metric(key, value, timestamp, 0) for key, value in metrics.items()],
+                    params=[mlflow.entities.Param(key, str(value)) for key, value in params.items()],
                 )
-                mlflow.log_params(
-                    {
-                        "snapshot_id": snapshot.snapshot_id,
-                        "contract_version": contract_ver,
-                        "code_provenance": code_prov,
-                        "preprocessing_version": cfg.preprocessing.version,
-                        "preprocessing_config_hash": cfg.preprocessing.config_hash,
-                        "normal_max_step_meters": cfg.preprocessing.normal_max_step_meters,
-                        "zero_depth_epsilon": cfg.preprocessing.zero_depth_epsilon,
-                    }
-                )
-                metrics: dict[str, float] = {}
-                for exp in snapshot.tables:
-                    metrics[f"gold_rows.{exp.table_name}"] = float(exp.row_count)
-                    mlflow.set_tag(f"gold_uri.{exp.table_name}", exp.remote_uri)
-                    mlflow.set_tag(f"gold_sha256.{exp.table_name}", exp.sha256)
-                if extra_metrics:
-                    for k, v in extra_metrics.items():
-                        metrics[k] = float(v)
-                if metrics:
-                    mlflow.log_metrics(metrics)
-
-                log.info(
-                    "mlflow_snapshot_logged",
-                    mlflow_run_id=ml_run.info.run_id,
-                    mlflow_mode=cfg.mlflow_mode,
-                    snapshot_id=snapshot.snapshot_id,
-                    category=category,
-                    code_provenance=code_prov,
-                )
-                return ml_run.info.run_id
+            except Exception:
+                client.set_terminated(mlflow_run_id, status="FAILED")
+                raise
+            client.set_terminated(mlflow_run_id, status="FINISHED")
+            log.info(
+                "mlflow_snapshot_logged", mlflow_run_id=mlflow_run_id,
+                mlflow_mode=cfg.mlflow_mode, snapshot_id=snapshot.snapshot_id,
+                category=category, code_provenance=code_prov,
+            )
+            return mlflow_run_id
     except MLflowConcurrentWriterError as exc:
         log.error(
             "mlflow_sqlite_concurrent_writer_blocked",

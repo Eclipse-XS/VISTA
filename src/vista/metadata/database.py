@@ -8,8 +8,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import Connection, Engine, create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.schema import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 
 from vista.config import (
     DEFAULT_QUALITY_CONFIG_HASH,
@@ -103,12 +104,25 @@ def create_db_engine(config: DatabaseConfig | None = None) -> Engine:
     return create_engine(cfg.sqlalchemy_url, future=True, pool_pre_ping=True)
 
 
-def _apply_additive_migrations(engine: Engine) -> None:
-    insp = inspect(engine)
-    existing_tables = set(insp.get_table_names())
-    is_sqlite = engine.dialect.name == "sqlite"
+def acquire_postgres_transaction_lock(session: Session, scope: str) -> None:
+    """Serialize writers sharing this PostgreSQL database for the lifetime of a transaction."""
+    if session.get_bind().dialect.name == "postgresql":
+        key = int.from_bytes(hashlib.sha256(scope.encode("utf-8")).digest()[:8], "big", signed=True)
+        session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
-    with engine.begin() as conn:
+
+def _migration_checksum(migration_id: str, description: str) -> str:
+    """Preserve the definition checksum format used by the two shipped migrations."""
+    definition = {"id": migration_id, "desc": description}
+    return hashlib.sha256(json.dumps(definition, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _apply_additive_migrations(conn: Connection) -> None:
+    insp = inspect(conn)
+    existing_tables = set(insp.get_table_names())
+    is_sqlite = conn.dialect.name == "sqlite"
+
+    with conn.begin_nested():
         for table_name, columns in _ADDITIVE_MIGRATIONS.items():
             if table_name not in existing_tables:
                 continue
@@ -321,19 +335,24 @@ def _apply_additive_migrations(engine: Engine) -> None:
             )
 
         # PostgreSQL-specific idempotent unique constraint evolution (preserves all historical rows)
-        if engine.dialect.name == "postgresql":
+        if conn.dialect.name == "postgresql":
             existing_constraints = {
-                r[0]
+                (r[0], r[1])
                 for r in conn.execute(
-                    text("SELECT conname FROM pg_constraint WHERE contype = 'u'")
+                    text(
+                        "SELECT t.relname, c.conname FROM pg_constraint c "
+                        "JOIN pg_class t ON t.oid = c.conrelid "
+                        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                        "WHERE c.contype = 'u' AND n.nspname = current_schema()"
+                    )
                 ).fetchall()
             }
             if "validation_results" in existing_tables:
-                if "uq_validation_sample_version" in existing_constraints:
+                if ("validation_results", "uq_validation_sample_version") in existing_constraints:
                     conn.execute(
                         text("ALTER TABLE validation_results DROP CONSTRAINT uq_validation_sample_version")
                     )
-                if "uq_validation_sample_ver_cfg" not in existing_constraints:
+                if ("validation_results", "uq_validation_sample_ver_cfg") not in existing_constraints:
                     conn.execute(
                         text(
                             "ALTER TABLE validation_results ADD CONSTRAINT uq_validation_sample_ver_cfg "
@@ -341,11 +360,14 @@ def _apply_additive_migrations(engine: Engine) -> None:
                         )
                     )
             if "quality_metrics" in existing_tables:
-                if "uq_quality_sample_ver" in existing_constraints:
+                fg = next(col for col in insp.get_columns("quality_metrics") if col["name"] == "fg_method_version")
+                if fg["nullable"]:
+                    conn.execute(text("ALTER TABLE quality_metrics ALTER COLUMN fg_method_version SET NOT NULL"))
+                if ("quality_metrics", "uq_quality_sample_ver") in existing_constraints:
                     conn.execute(
                         text("ALTER TABLE quality_metrics DROP CONSTRAINT uq_quality_sample_ver")
                     )
-                if "uq_quality_sample_ver_cfg" not in existing_constraints:
+                if ("quality_metrics", "uq_quality_sample_ver_cfg") not in existing_constraints:
                     conn.execute(
                         text(
                             "ALTER TABLE quality_metrics ADD CONSTRAINT uq_quality_sample_ver_cfg "
@@ -354,20 +376,25 @@ def _apply_additive_migrations(engine: Engine) -> None:
                         )
                     )
             if "gold_exports" in existing_tables:
-                if "uq_gold_export_snapshot_table" not in existing_constraints:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_gold_exports_snapshot_id ON gold_exports (snapshot_id)"))
+                if ("gold_exports", "uq_gold_export_snapshot_table") not in existing_constraints:
                     dup_exports = conn.execute(
                         text(
                             "SELECT 1 FROM gold_exports WHERE snapshot_id IS NOT NULL "
                             "GROUP BY snapshot_id, table_name HAVING COUNT(*) > 1 LIMIT 1"
                         )
                     ).fetchone()
-                    if dup_exports is None:
-                        conn.execute(
-                            text(
-                                "ALTER TABLE gold_exports ADD CONSTRAINT uq_gold_export_snapshot_table "
-                                "UNIQUE (snapshot_id, table_name)"
-                            )
+                    if dup_exports is not None:
+                        raise RuntimeError(
+                            "Cannot migrate gold_exports: duplicate non-null (snapshot_id, table_name) "
+                            "keys. Back up and reconcile the conflicting registrations before retrying."
                         )
+                    conn.execute(
+                        text(
+                            "ALTER TABLE gold_exports ADD CONSTRAINT uq_gold_export_snapshot_table "
+                            "UNIQUE (snapshot_id, table_name)"
+                        )
+                    )
 
         # Record applied migrations idempotently in schema_migrations
         if "schema_migrations" in existing_tables:
@@ -379,9 +406,7 @@ def _apply_additive_migrations(engine: Engine) -> None:
             for mig_id, desc in _MIGRATION_SPECS:
                 if mig_id in applied:
                     continue
-                chk = hashlib.sha256(
-                    json.dumps({"id": mig_id, "desc": desc}, sort_keys=True).encode("utf-8")
-                ).hexdigest()
+                chk = _migration_checksum(mig_id, desc)
                 conn.execute(
                     text(
                         "INSERT INTO schema_migrations (migration_id, description, checksum, applied_at) "
@@ -418,9 +443,70 @@ def check_pre_migration(engine: Engine) -> dict[str, Any]:
     }
 
 
-def verify_schema_migrations(engine: Engine) -> dict[str, Any]:
-    """Run post-migration verification asserting all required tables, columns, and migration records exist."""
-    insp = inspect(engine)
+def _postgres_contract_issues(conn: Connection, insp, tables: set[str]) -> list[str]:
+    issues: list[str] = []
+    aliases = {"FLOAT": "DOUBLE PRECISION"}
+    for name, table in Base.metadata.tables.items():
+        if name not in tables:
+            continue
+        columns = {column["name"]: column for column in insp.get_columns(name)}
+        for column in table.columns:
+            actual = columns.get(column.name)
+            if actual is None:
+                continue
+            expected_type = column.type.compile(dialect=conn.dialect)
+            actual_type = actual["type"].compile(dialect=conn.dialect)
+            if aliases.get(expected_type, expected_type) != aliases.get(actual_type, actual_type):
+                issues.append(f"{name}.{column.name} type {actual_type}, expected {expected_type}")
+            if actual["nullable"] != column.nullable:
+                issues.append(f"{name}.{column.name} nullable={actual['nullable']}, expected {column.nullable}")
+        if tuple(insp.get_pk_constraint(name).get("constrained_columns") or ()) != tuple(table.primary_key.columns.keys()):
+            issues.append(f"{name} wrong primary key")
+        uniques = {tuple(item["column_names"]) for item in insp.get_unique_constraints(name)}
+        foreign = {
+            (tuple(item["constrained_columns"]), item["referred_table"], tuple(item["referred_columns"]))
+            for item in insp.get_foreign_keys(name)
+        }
+        checks = {item["name"]: item["sqltext"] for item in insp.get_check_constraints(name)}
+        for constraint in table.constraints:
+            if isinstance(constraint, UniqueConstraint) and tuple(constraint.columns.keys()) not in uniques:
+                issues.append(f"{name} missing UNIQUE {tuple(constraint.columns.keys())}")
+            elif isinstance(constraint, ForeignKeyConstraint):
+                key = (
+                    tuple(constraint.columns.keys()), constraint.referred_table.name,
+                    tuple(element.column.name for element in constraint.elements),
+                )
+                if key not in foreign:
+                    issues.append(f"{name} missing FOREIGN KEY {key}")
+            elif isinstance(constraint, CheckConstraint):
+                actual_check = checks.get(constraint.name, "")
+                if actual_check.strip("() ") != str(constraint.sqltext).strip("() "):
+                    issues.append(f"{name} missing or changed CHECK {constraint.name}")
+        indexes = {
+            (tuple(item["column_names"]), item["unique"])
+            for item in insp.get_indexes(name)
+            if not item.get("dialect_options", {}).get("postgresql_where")
+        }
+        for index in table.indexes:
+            if (tuple(index.columns.keys()), bool(index.unique)) not in indexes:
+                issues.append(f"{name} missing index {index.name}")
+    invalid_constraints = conn.execute(text(
+        "SELECT c.conname FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = current_schema() AND NOT c.convalidated"
+    )).scalars()
+    issues.extend(f"unvalidated constraint {name}" for name in invalid_constraints)
+    invalid_indexes = conn.execute(text(
+        "SELECT idx.relname FROM pg_index i JOIN pg_class idx ON idx.oid = i.indexrelid "
+        "JOIN pg_namespace n ON n.oid = idx.relnamespace "
+        "WHERE n.nspname = current_schema() AND NOT i.indisvalid"
+    )).scalars()
+    issues.extend(f"invalid index {name}" for name in invalid_indexes)
+    return issues
+
+
+def _verify_schema_migrations(conn: Connection) -> dict[str, Any]:
+    insp = inspect(conn)
     tables = set(insp.get_table_names())
     expected_tables = set(Base.metadata.tables.keys())
     missing_tables = sorted(expected_tables - tables)
@@ -434,35 +520,48 @@ def verify_schema_migrations(engine: Engine) -> dict[str, Any]:
         if diff:
             missing_columns[tname] = diff
 
-    applied: list[str] = []
+    applied = {}
     if "schema_migrations" in tables:
-        with engine.connect() as conn:
-            applied = [
-                str(r[0])
-                for r in conn.execute(
-                    text("SELECT migration_id FROM schema_migrations ORDER BY migration_id")
-                ).fetchall()
-            ]
-    ok = (not missing_tables) and (not missing_columns) and (SCHEMA_VERSION in applied)
-    if not ok:
+        applied = {
+            row.migration_id: (row.description, row.checksum)
+            for row in conn.execute(text(
+                "SELECT migration_id, description, checksum FROM schema_migrations ORDER BY migration_id"
+            ))
+        }
+    migration_issues = [
+        mid for mid, desc in _MIGRATION_SPECS
+        if applied.get(mid) != (desc, _migration_checksum(mid, desc))
+    ]
+    physical_issues = _postgres_contract_issues(conn, insp, tables) if conn.dialect.name == "postgresql" else []
+    if missing_tables or missing_columns or migration_issues or physical_issues:
         raise RuntimeError(
             f"Schema verification failed: missing_tables={missing_tables}, "
-            f"missing_columns={missing_columns}, applied={applied}, expected={SCHEMA_VERSION}"
+            f"missing_columns={missing_columns}, missing_or_changed_migrations={migration_issues}, "
+            f"physical_contract={physical_issues}"
         )
     return {
         "ok": True,
-        "dialect": engine.dialect.name,
+        "dialect": conn.dialect.name,
         "schema_version": SCHEMA_VERSION,
-        "applied_migrations": applied,
+        "applied_migrations": list(applied),
         "table_count": len(tables),
     }
 
 
+def verify_schema_migrations(engine: Engine) -> dict[str, Any]:
+    """Verify recorded definitions and the physical PostgreSQL schema."""
+    with engine.connect() as conn:
+        return _verify_schema_migrations(conn)
+
+
 def init_db(engine: Engine) -> None:
     """Idempotently create all VISTA operational metadata tables and versioned additive upgrades."""
-    Base.metadata.create_all(engine)
-    _apply_additive_migrations(engine)
-    verify_schema_migrations(engine)
+    with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(216702004)"))
+        Base.metadata.create_all(conn)
+        _apply_additive_migrations(conn)
+        _verify_schema_migrations(conn)
 
 
 class DatabaseSessionManager:

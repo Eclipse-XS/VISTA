@@ -15,9 +15,9 @@ from vista.ingestion.archive import SPLITS, stage_archive
 from vista.ingestion.catalog import get_category_spec, probe_category_source
 from vista.ingestion.downloader import download_resumable
 from vista.logging import get_logger
-from vista.metadata.database import DatabaseSessionManager
+from vista.metadata.database import DatabaseSessionManager, acquire_postgres_transaction_lock
 from vista.metadata.repository import MetadataRepository
-from vista.storage.base import StorageBackend, md5_file, sha256_file
+from vista.storage.base import CorruptedCacheError, StorageBackend, md5_file, sha256_file
 from vista.storage.budget import LocalCacheBudgetManager
 from vista.storage.paths import bronze_archive_path, bronze_manifest_path, bronze_raw_sample_path
 from vista.storage.recovery import validate_archive_member_path
@@ -247,6 +247,8 @@ def ingest_category_to_bronze(
             final_size = archive_dest.stat().st_size if archive_dest.is_file() else 0
             if final_size and final_size != archive_expected:
                 raise ValueError(f"Cached archive has unexpected size: {archive_dest}")
+            if final_size and remote is not None and not storage.matches_local_file(archive_dest, remote, remote_archive_rel):
+                raise CorruptedCacheError(f"Cached Bronze archive checksum differs: {archive_dest}")
             partial_size = part.stat().st_size if part.is_file() and remote is None else 0
             peak_req = LocalCacheBudgetManager.estimate_peak_temp_bytes(
                 archive_expected, include_extraction=stream_root is None, expansion_factor=2.2
@@ -259,7 +261,7 @@ def ingest_category_to_bronze(
                 )
             )
             if remote is not None:
-                archive_path = storage.download_file(remote_archive_rel, archive_dest)
+                archive_path = archive_dest if final_size else storage.download_file(remote_archive_rel, archive_dest)
                 archive_size = archive_path.stat().st_size
                 archive_md5 = md5_file(archive_path)
                 archive_sha256 = sha256_file(archive_path)
@@ -302,15 +304,18 @@ def ingest_category_to_bronze(
 
         archive_uploaded_now = False
         if upload_archive_to_remote:
-            _, archive_uploaded_now = storage.upload_file(
-                archive_path, remote_archive_rel, overwrite=False
-            )
+            with db.session() as writer:
+                acquire_postgres_transaction_lock(writer, f"vista:{remote_archive_rel}")
+                _, archive_uploaded_now = storage.upload_file(
+                    archive_path, remote_archive_rel, overwrite=False
+                )
         archive_remote_uri = storage.full_uri(remote_archive_rel)
     log.info("bronze_samples_discovered", category=category, count=len(samples))
 
     # Build immutable provenance manifest JSON and upload to Bronze
     manifest_records: list[dict[str, Any]] = []
     with db.session() as sess:
+        acquire_postgres_transaction_lock(sess, f"vista:{remote_archive_rel}")
         repo = MetadataRepository(sess)
         repo.upsert_dataset_version(
             dataset_name=cfg.dataset_name,
@@ -453,12 +458,14 @@ def ingest_category_to_bronze(
     remote_manifest_rel = bronze_manifest_path(
         category, f"manifest_{manifest_hash}.json", dataset_version=cfg.dataset_version
     )
-    storage.write_bytes(
-        manifest_bytes,
-        remote_manifest_rel,
-        tmp_dir=cfg.storage.local_cache_dir / "tmp",
-        overwrite=False,
-    )
+    with db.session() as writer:
+        acquire_postgres_transaction_lock(writer, f"vista:{remote_manifest_rel}")
+        storage.write_bytes(
+            manifest_bytes,
+            remote_manifest_rel,
+            tmp_dir=cfg.storage.local_cache_dir / "tmp",
+            overwrite=False,
+        )
     manifest_remote_uri = storage.full_uri(remote_manifest_rel)
 
     return IngestionSummary(

@@ -42,6 +42,10 @@ class SnapshotIntegrityError(SnapshotImmutabilityError):
     """Raised when remote/local/PostgreSQL Gold snapshot state or checksums are inconsistent."""
 
 
+class SourceIdentityError(ValueError):
+    """An existing scientific object was presented with different source identity."""
+
+
 class InvalidStateTransitionError(ValueError):
     """Raised when an operational PipelineRun, StageRun, or GoldSnapshot transition is illegal."""
 
@@ -263,12 +267,12 @@ class MetadataRepository:
             self.session.add(row)
             self.session.flush()
         else:
-            if row.sha256 != sha256:
-                raise RuntimeError(
-                    f"Bronze archive checksum mismatch for {archive_filename}: "
-                    f"recorded={row.sha256}, observed={sha256}"
+            if (row.sha256, row.size_bytes, row.source_url, row.remote_uri) != (
+                sha256, size_bytes, source_url, remote_uri
+            ):
+                raise SourceIdentityError(
+                    f"Bronze archive {archive_filename!r} conflicts with its registered bytes or source address"
                 )
-            row.remote_uri = remote_uri
             row.local_cache_path = local_cache_path
             row.status = status
         return row
@@ -283,9 +287,15 @@ class MetadataRepository:
             self.session.add(row)
             self.session.flush()
         else:
-            for k, v in kwargs.items():
-                if k != "sample_key":
-                    setattr(row, k, v)
+            changes = sorted(
+                name for name, value in kwargs.items()
+                if name not in {"sample_key", "discovered_at"} and getattr(row, name) != value
+            )
+            if changes:
+                raise SourceIdentityError(
+                    f"Sample {sample_key!r} has conflicting source identity fields {changes}. "
+                    "Use a new dataset version for changed source content."
+                )
         return row
 
     def upsert_file_manifest(self, **kwargs: Any) -> FileManifest:
@@ -300,8 +310,17 @@ class MetadataRepository:
             self.session.add(row)
             self.session.flush()
         else:
+            if row.layer == "bronze":
+                changes = sorted(
+                    name for name, value in kwargs.items()
+                    if name not in {"run_id", "status", "created_at"} and getattr(row, name) != value
+                )
+                if changes:
+                    raise SourceIdentityError(
+                        f"Bronze manifest {row.relative_path!r} has conflicting identity fields {changes}"
+                    )
             for k, v in kwargs.items():
-                if k not in ("layer", "relative_path"):
+                if k not in ("layer", "relative_path", "created_at"):
                     setattr(row, k, v)
         return row
 

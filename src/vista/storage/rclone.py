@@ -541,7 +541,7 @@ class RcloneStorageBackend(StorageBackend):
         local_dest.parent.mkdir(parents=True, exist_ok=True)
         if skip_if_exists and local_dest.is_file():
             remote_info = self.stat(normalized)
-            if remote_info and remote_info.size_bytes == local_dest.stat().st_size:
+            if remote_info and self.matches_local_file(local_dest, remote_info, normalized):
                 return local_dest
 
         # Process- and thread-safe unique staging file to prevent concurrent worker collisions
@@ -589,6 +589,21 @@ class RcloneStorageBackend(StorageBackend):
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
 
+    def _readback_sha256(self, subpath: str, expected_size: int) -> str:
+        normalized = validate_workspace_path(subpath)
+        result = self._run_rclone(
+            ["hashsum", "sha256", self._remote_spec(normalized), "--download"],
+            target_path=normalized,
+        )
+        rows = result.stdout.splitlines()
+        fields = rows[0].split(maxsplit=1) if len(rows) == 1 else []
+        if len(fields) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+            raise StorageIntegrityError(
+                "Expected one SHA-256 from remote readback",
+                operation="readback_sha256", path=normalized,
+            )
+        return fields[0].lower()
+
     def read_bytes(self, subpath: str, max_bytes: int | None = None) -> bytes:
         normalized = validate_workspace_path(subpath)
         args = ["cat", self._remote_spec(normalized)]
@@ -628,7 +643,10 @@ class RcloneStorageBackend(StorageBackend):
             raise FileNotFoundError(f"Local directory does not exist: {local_dir}")
         normalized = validate_workspace_path(dest_subpath)
         if is_bronze_path(normalized):
-            overwrite = False
+            files = sorted(path for path in local_dir.rglob("*") if path.is_file())
+            for path in files:
+                self.upload_file(path, f"{normalized}/{path.relative_to(local_dir).as_posix()}")
+            return len(files)
         file_count = sum(1 for p in local_dir.rglob("*") if p.is_file())
         if file_count == 0:
             return 0

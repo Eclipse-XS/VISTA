@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -309,11 +310,36 @@ def test_postgresql_populated_versioning_migration_and_constraint_enforcement(tm
         assert pre["row_counts"]["quality_metrics"] == 6
 
         # 3. Apply idempotent migration TWICE and verify post-migration state
-        init_db(pg_engine)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(init_db, (pg_engine, pg_engine)))
         init_db(pg_engine)
         post = verify_schema_migrations(pg_engine)
         assert post["ok"] is True
         assert post["schema_version"] == SCHEMA_VERSION
+        with pg_engine.begin() as conn:
+            conn.execute(text("ALTER TABLE gold_exports DROP CONSTRAINT uq_gold_export_snapshot_table"))
+            conn.execute(text(
+                "INSERT INTO gold_exports(snapshot_id,dataset_version,table_name,row_count,schema_json,"
+                "local_path,remote_uri,sha256,size_bytes,exported_at) "
+                "SELECT 'duplicate','1.0.0','samples',0,'{}','','','digest',0,now() "
+                "FROM generate_series(1,2)"
+            ))
+        with pytest.raises(RuntimeError, match="missing UNIQUE"):
+            verify_schema_migrations(pg_engine)
+        with pytest.raises(RuntimeError, match="duplicate non-null"):
+            init_db(pg_engine)
+        with pg_engine.begin() as conn:
+            assert conn.execute(text("SELECT count(*) FROM gold_exports")).scalar_one() == 2
+            conn.execute(text("DELETE FROM gold_exports WHERE snapshot_id='duplicate'"))
+        init_db(pg_engine)
+        with pg_engine.begin() as conn:
+            conn.execute(text("UPDATE schema_migrations SET checksum='changed' WHERE migration_id=:id"),
+                         {"id": SCHEMA_VERSION})
+        with pytest.raises(RuntimeError, match="missing_or_changed_migrations"):
+            verify_schema_migrations(pg_engine)
+        with pg_engine.begin() as conn:
+            conn.execute(text("DELETE FROM schema_migrations WHERE migration_id=:id"), {"id": SCHEMA_VERSION})
+        init_db(pg_engine)
 
         # Verify all historical rows preserved & backfilled with exact v1 default hashes
         with db.session() as sess:

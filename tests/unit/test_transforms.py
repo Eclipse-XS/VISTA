@@ -38,3 +38,45 @@ def test_plane_depth_and_normals_accuracy_and_determinism(tmp_path: Path) -> Non
     save_deterministic_npz(p1, arrays)
     save_deterministic_npz(p2, arrays)
     assert sha256_file(p1) == sha256_file(p2)
+
+
+@pytest.mark.parametrize("surface", ["slope", "curve", "discontinuity", "hole", "empty", "thin", "degenerate"])
+def test_surface_geometry_against_analytic_controls(surface: str) -> None:
+    grid = np.arange(-3, 4, dtype=np.float32) * 0.002
+    x, y = np.meshgrid(grid, grid)
+    z = np.full_like(x, 0.75)
+    if surface == "slope":
+        z += 0.25 * x - 0.5 * y
+    elif surface == "curve":
+        z += 5 * x**2 + 10 * y**2
+    elif surface == "discontinuity":
+        z[:, 4:] += 0.15
+    elif surface == "degenerate":
+        y = x.copy()
+
+    xyz = np.stack([x, y, z], axis=-1)
+    if surface == "hole":
+        xyz[3, 2] = np.nan
+    elif surface == "empty":
+        xyz.fill(0)
+        xyz[0, 0, 0] = np.inf
+    elif surface == "thin":
+        xyz[:, :3] = 0
+        xyz[:, 4:] = 0
+
+    result = xyz_to_depth_and_normals(xyz, PreprocessingConfig(compute_normals=True))
+    assert result.normals is not None
+    if surface in {"slope", "curve"}:
+        j, i = 4, 4
+        a, b = (0.25, -0.5) if surface == "slope" else (10 * grid[i], 20 * grid[j])
+        toward_camera = np.array([a, b, -1])
+        np.testing.assert_allclose(result.normals[j, i], toward_camera / np.linalg.norm(toward_camera), atol=2e-5)
+        assert result.depth[j, i] == z[j, i]
+    else:
+        assert np.isnan(result.normals[3, 3]).all()
+        assert bool(result.valid_mask[3, 3]) == (surface != "empty")
+        if surface == "hole":
+            assert np.isnan(result.depth[3, 2])
+            np.testing.assert_allclose(result.normals[3, 4], [0, 0, -1])
+        if surface in {"empty", "thin", "degenerate"}:
+            assert np.isnan(result.normals).all()

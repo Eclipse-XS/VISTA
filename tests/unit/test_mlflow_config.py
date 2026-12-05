@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ import pytest
 from vista.analytics.gold_publisher import GoldSnapshotPublishResult
 from vista.analytics.mlflow_hook import (
     MLflowConcurrentWriterError,
+    backup_mlflow_sqlite,
     log_gold_snapshot_to_mlflow,
 )
 from vista.config import PROJECT_ROOT, VistaConfig, resolve_mlflow_tracking_uri
@@ -25,6 +28,21 @@ def _clear_mlflow_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "VISTA_MLFLOW_FAILURE_POLICY",
     ):
         monkeypatch.delenv(key, raising=False)
+
+
+def test_sqlite_tracking_backup_includes_committed_wal_only(tmp_path: Path) -> None:
+    source, destination = tmp_path / "tracking.db", tmp_path / "backup.db"
+    with closing(sqlite3.connect(source)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("CREATE TABLE tags (name TEXT NOT NULL)")
+        writer.execute("INSERT INTO tags VALUES ('committed')")
+        writer.commit()
+        writer.execute("INSERT INTO tags VALUES ('pending')")
+        assert backup_mlflow_sqlite(source, destination) == destination
+        with closing(sqlite3.connect(destination)) as recovered:
+            assert recovered.execute("SELECT name FROM tags").fetchall() == [("committed",)]
+        with pytest.raises(FileExistsError):
+            backup_mlflow_sqlite(source, destination)
 
 
 def test_env_example_supports_deterministic_local_and_server_modes(monkeypatch: pytest.MonkeyPatch) -> None:

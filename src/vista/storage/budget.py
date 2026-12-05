@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import time
 import uuid
@@ -30,6 +31,36 @@ from vista.storage.base import (
 )
 
 log = get_logger(__name__)
+_OWNER_HOST = f"{platform.system()}:{platform.node()}"
+
+
+def _process_birth(pid: int) -> str | None:
+    """Return a stable OS creation token that changes when a PID is reused."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *(ctypes.POINTER(wintypes.FILETIME),) * 4)
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+        finally:
+            kernel.CloseHandle(handle)
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return f"{boot}:{stat[19]}"
+    except (OSError, IndexError):
+        return None
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -37,18 +68,24 @@ def _pid_is_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return False
+            return ctypes.get_last_error() == 5  # ACCESS_DENIED is not proof of death.
         try:
-            exit_code = ctypes.c_ulong()
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            exit_code = wintypes.DWORD()
+            ok = kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code))
             return bool(ok and exit_code.value == STILL_ACTIVE)
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -108,6 +145,7 @@ class BudgetReservation:
         self.reservation_id = reservation_id
         self.file_path = file_path
         self.pid = os.getpid()
+        self.owner_birth = _process_birth(self.pid)
         self.initial_reserved_bytes = int(initial_reserved_bytes)
         self.reserved_bytes = int(initial_reserved_bytes)
         self.label = label
@@ -280,7 +318,8 @@ class LocalCacheBudgetManager:
         """Mark `path` as actively in use by this worker so LRU eviction cannot delete it."""
         self._leases_dir.mkdir(parents=True, exist_ok=True)
         lease_file = self._leases_dir / f"{_path_key(path)}.{os.getpid()}.{uuid.uuid4().hex[:8]}.lease"
-        lease_file.write_text(str(path.resolve()), encoding="utf-8")
+        with interprocess_file_lock(self._lock_path):
+            lease_file.write_text(str(path.resolve()), encoding="utf-8")
         try:
             self.touch(path)
             yield
@@ -288,28 +327,27 @@ class LocalCacheBudgetManager:
             lease_file.unlink(missing_ok=True)
 
     def _active_reserved_bytes_unlocked(self) -> int:
-        """Sum active reservations across live processes, reclaiming stale dead-PID / expired entries."""
+        """Reclaim only reservations whose owner is proven dead or replaced."""
         self._reservations_dir.mkdir(parents=True, exist_ok=True)
-        now = time.time()
         total = 0
         for res_file in self._reservations_dir.glob("*.res.json"):
             try:
                 data = json.loads(res_file.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 continue
-            except Exception:  # noqa: BLE001
-                res_file.unlink(missing_ok=True)
-                continue
+            except (OSError, ValueError) as exc:
+                raise DiskBudgetExceededError(f"Cannot read reservation accounting: {res_file}") from exc
             pid = int(data.get("pid", 0))
-            expires_at = data.get("expires_at")
-            expired = expires_at is not None and now > float(expires_at)
-            if not _pid_is_alive(pid) or expired:
+            local_owner = data.get("owner_host", _OWNER_HOST) == _OWNER_HOST
+            birth = _process_birth(pid) if local_owner and data.get("owner_birth") else None
+            replaced = birth is not None and birth != data.get("owner_birth")
+            if local_owner and (replaced or not _pid_is_alive(pid)):
                 res_file.unlink(missing_ok=True)
                 log.info(
                     "stale_budget_reservation_reclaimed",
                     reservation_file=res_file.name,
                     stale_pid=pid,
-                    expired=expired,
+                    pid_reused=replaced,
                 )
                 continue
             total += max(0, int(data.get("reserved_bytes", 0)))
@@ -325,6 +363,8 @@ class LocalCacheBudgetManager:
         payload = {
             "reservation_id": reservation.reservation_id,
             "pid": reservation.pid,
+            "owner_host": _OWNER_HOST,
+            "owner_birth": reservation.owner_birth,
             "reserved_bytes": reservation.reserved_bytes,
             "initial_reserved_bytes": reservation.initial_reserved_bytes,
             "label": reservation.label,
@@ -382,6 +422,8 @@ class LocalCacheBudgetManager:
                 if not entry.get("verified_remote", False):
                     continue
                 p = Path(str(entry["path"])).resolve()
+                if not any(root in p.parents for root in self.managed_roots):
+                    continue
                 if not p.exists():
                     idx.pop(str(p), None)
                     dirty = True

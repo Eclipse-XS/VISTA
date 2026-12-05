@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import tarfile
 import uuid
 from pathlib import Path
@@ -31,6 +32,7 @@ from vista.metadata.backup import (
     BACKUP_FORMAT_VERSION,
     DUMP_FILENAME,
     MANIFEST_FILENAME,
+    RESTORE_RECEIPT_FILENAME,
     BackupIntegrityError,
     BackupSecurityError,
     DatabaseBackupError,
@@ -138,7 +140,7 @@ def _make_cfg(local_root: Path, *, db_cfg: DatabaseConfig) -> VistaConfig:
     )
 
 
-def test_backup_manifest_hygiene_tamper_detection_and_retention(tmp_path: Path) -> None:
+def test_backup_manifest_hygiene_tamper_detection_and_retention(tmp_path: Path, monkeypatch) -> None:
     """Offline tests for backup verification fail-closed checks, credential hygiene, and pruning."""
     # 1. SQLite database is cleanly rejected
     sqlite_cfg = DatabaseConfig(url_override=f"sqlite:///{tmp_path / 'local.db'}")
@@ -182,37 +184,62 @@ def test_backup_manifest_hygiene_tamper_detection_and_retention(tmp_path: Path) 
     with pytest.raises(BackupSecurityError, match="google_oauth_access_token"):
         verify_database_backup(secret_dir)
 
-    # 4. Safe retention policy prunes only older valid backup dirs and preserves unrelated folders
+    # 4. Retention protects the last verified restore and ignores newer corrupt backups.
+    monkeypatch.setattr("vista.metadata.backup.find_pg_binary", lambda name: name)
+    monkeypatch.setattr(
+        "vista.metadata.backup.subprocess.run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "1; TABLE samples\n", ""),
+    )
     prune_root = tmp_path / "prune_root"
     prune_root.mkdir()
     unrelated = prune_root / "keep_unrelated_notes"
     unrelated.mkdir()
     (unrelated / "readme.txt").write_text("do not delete", encoding="utf-8")
 
-    for idx in range(5):
+    directories = []
+    for idx in range(6):
         bid = f"pg_backup_2026120{idx + 1}T000000Z_0000000{idx}"
         d = prune_root / bid
         d.mkdir()
+        directories.append(d)
+        archive = d / DUMP_FILENAME
+        archive.write_bytes(b"verified fixture")
         (d / MANIFEST_FILENAME).write_text(
             json.dumps(
                 {
                     "backup_format_version": BACKUP_FORMAT_VERSION,
                     "backup_id": bid,
                     "created_at_utc": f"2026-12-0{idx + 1}T00:00:00+00:00",
+                    "dump_size_bytes": archive.stat().st_size,
+                    "dump_sha256": sha256_file(archive),
                 }
             ),
             encoding="utf-8",
         )
+    (directories[-1] / DUMP_FILENAME).write_bytes(b"corrupt fixture!")
+    assert prune_local_backups(prune_root, keep_last=2) == []
+    oldest = directories[0]
+    (oldest / RESTORE_RECEIPT_FILENAME).write_text(
+        json.dumps({
+            "backup_id": oldest.name,
+            "manifest_sha256": sha256_file(oldest / MANIFEST_FILENAME),
+            "dump_sha256": sha256_file(oldest / DUMP_FILENAME),
+        }), encoding="utf-8",
+    )
+    try:
+        (prune_root / "linked-backup").symlink_to(oldest, target_is_directory=True)
+    except OSError:
+        pass  # Some Windows installations restrict creating directory symlinks.
     pruned = prune_local_backups(
         prune_root,
         keep_last=2,
-        protect_backup_ids={"pg_backup_20261201T000000Z_00000000"},
     )
     assert pruned == [
         "pg_backup_20261203T000000Z_00000002",
         "pg_backup_20261202T000000Z_00000001",
     ]
-    assert (prune_root / "pg_backup_20261201T000000Z_00000000").is_dir()  # protected
+    assert oldest.is_dir()
+    assert directories[-1].is_dir()
     assert (prune_root / "pg_backup_20261204T000000Z_00000003").is_dir()
     assert (prune_root / "pg_backup_20261205T000000Z_00000004").is_dir()
     assert unrelated.is_dir()
@@ -226,7 +253,7 @@ def test_backup_manifest_hygiene_tamper_detection_and_retention(tmp_path: Path) 
 
 
 @pytest.mark.postgres
-def test_postgresql_destructive_disaster_recovery_drill(tmp_path: Path) -> None:
+def test_postgresql_destructive_disaster_recovery_drill(tmp_path: Path, monkeypatch) -> None:
     """Full disposable-DB disaster recovery drill: populate -> backup -> DROP DB + wipe disk -> restore -> reconcile -> recover samples."""
     pg_cfg = DatabaseConfig.load()
     admin_url = f"postgresql+psycopg://{pg_cfg.user}:{pg_cfg.password}@{pg_cfg.host}:{pg_cfg.port}/postgres"
@@ -359,13 +386,28 @@ def test_postgresql_destructive_disaster_recovery_drill(tmp_path: Path) -> None:
 
         # 2. Create & verify PostgreSQL backup (also uploaded to durable remote workspace)
         backup_root = tmp_path / "pg_backups"
-        bkp = create_database_backup(
-            src_db_cfg,
-            backup_root,
-            storage=durable_remote,
-            upload_to_remote=True,
-            keep_last_local=3,
-        )
+        real_run = subprocess.run
+        wrote_concurrently = False
+
+        def dump_then_commit(args, **kwargs):
+            nonlocal wrote_concurrently
+            result = real_run(args, **kwargs)
+            if "--format=custom" in args:
+                with src_engine.begin() as conn:
+                    conn.execute(text(
+                        "INSERT INTO samples (sample_key,dataset_version,category_name,split,defect_type,"
+                        "sample_id,discovered_at) VALUES ('late-audit-sample','1.0.0','dowel','train','good','late',now())"
+                    ))
+                    conn.execute(text("UPDATE samples SET rgb_sha256=:new WHERE sample_pk=1"), {"new": "a" * 64})
+                wrote_concurrently = True
+            return result
+
+        with monkeypatch.context() as instrumentation:
+            instrumentation.setattr("vista.metadata.backup.subprocess.run", dump_then_commit)
+            bkp = create_database_backup(
+                src_db_cfg, backup_root, storage=durable_remote, upload_to_remote=True, keep_last_local=3,
+            )
+        assert wrote_concurrently
         assert bkp.table_row_counts["samples"] == 12
         assert bkp.table_row_counts["artifact_lineage"] == 12
         assert snap.snapshot_id in bkp.committed_snapshot_ids

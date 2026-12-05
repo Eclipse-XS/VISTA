@@ -7,11 +7,13 @@ import hashlib
 import json
 import ssl
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pyarrow.parquet as pq
@@ -43,6 +45,7 @@ from vista.metadata.models import (
     SilverArtifact,
     ValidationResult,
 )
+from vista.quality.audit import verify_normalization_values, verify_sample_numerics
 from vista.quality.normalization import (
     ML_NORMALIZED_FEATURE_MAP,
     fit_train_only_normalizer,
@@ -62,6 +65,7 @@ from vista.storage.paths import (
     gold_snapshot_file_path,
     silver_category_prefix,
 )
+from vista.validation.rules import is_ml_eligible_validation, quality_supports_ml
 
 GATES = (
     "Source",
@@ -320,11 +324,16 @@ def _audit_silver(
     return "PASS", "Committed shard checksums, sample references and XYZ lineage reconcile."
 
 
-def _audit_norm(cfg, category, samples, validation, metrics, norms, features) -> tuple[str, str]:
+def _audit_norm(cfg, category, samples, validation, metrics, norms, features, *, deep=False) -> tuple[str, str]:
     if len(norms) != 1:
         return ("FAIL" if norms else "NOT VERIFIED"), f"Found {len(norms)} active normalizers"
     norm = norms[0]
     fields = [raw for raw, _ in ML_NORMALIZED_FEATURE_MAP]
+    eligible = {
+        pk for pk, row in metrics.items()
+        if is_ml_eligible_validation(validation.get(pk))
+        and quality_supports_ml(row.valid_point_ratio, row.rgb_brightness_mean)
+    }
     train = [
         {
             **{key: getattr(metrics[s.sample_pk], key) for key in fields},
@@ -337,10 +346,7 @@ def _audit_norm(cfg, category, samples, validation, metrics, norms, features) ->
         }
         for s in sorted(samples, key=lambda sample: (sample.defect_type, sample.sample_id))
         if s.split == "train"
-        and s.sample_pk in metrics
-        and s.sample_pk in validation
-        and validation[s.sample_pk].status in ("PASS", "WARN")
-        and not validation[s.sample_pk].is_cross_split_leak
+        and s.sample_pk in eligible
     ]
     if not train:
         return "FAIL", "No eligible training records for the active normalizer"
@@ -364,7 +370,7 @@ def _audit_norm(cfg, category, samples, validation, metrics, norms, features) ->
             json.dumps(json.loads(norm.params_json), sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         != norm.params_sha256
-        or Counter(x.sample_pk for x in features) != Counter(metrics.keys())
+        or Counter(x.sample_pk for x in features) != Counter(eligible)
         or any(
             x.norm_artifact_id != norm.norm_artifact_id
             or x.train_manifest_hash != bundle.train_manifest_hash
@@ -372,23 +378,34 @@ def _audit_norm(cfg, category, samples, validation, metrics, norms, features) ->
         )
     ):
         return "FAIL", "Stored normalization did not match an independent train-only fit"
-    return "PASS", f"Recomputed normalization from {len(train)} eligible training samples."
+    if deep:
+        try:
+            verify_normalization_values(train, metrics, features, json.loads(norm.params_json), cfg.quality.outlier_robust_z_threshold)
+        except (KeyError, TypeError, ValueError) as exc:
+            return "FAIL", str(exc)
+    return "PASS", (
+        f"Recomputed normalization from {len(train)} eligible training samples."
+        + (f" Independently checked all {len(features)} frozen feature rows." if deep else "")
+    )
 
 
-def _audit_gold(cfg, metadata, remote, snapshot_dir) -> dict[str, Any]:
+def _audit_gold(cfg, metadata, remote, snapshot_dir, *, storage=None) -> dict[str, Any]:
     verification = verify_snapshot_directory(snapshot_dir)
     document = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
     snapshot_id = verification.snapshot_id
     registered = next((s for s in metadata["snapshots"] if s.snapshot_id == snapshot_id), None)
-    filenames = ["manifest.json", *(f"{table}.parquet" for table in document["artifacts"])]
-    remote_ok = all(
-        _matches(
-            remote.get(gold_snapshot_file_path(snapshot_id, file.name)),
-            file.stat().st_size,
-            md5_file(file),
-        )
-        for file in (snapshot_dir / name for name in filenames)
-    )
+    filenames = ["manifest.json", "schemas.json", *(f"{table}.parquet" for table in document["artifacts"])]
+    verified_files = []
+    for name in filenames:
+        file = snapshot_dir / name
+        path = gold_snapshot_file_path(snapshot_id, name)
+        info = remote.get(path)
+        if info is not None and (
+            storage.matches_local_file(file, info, path) if storage is not None
+            else _matches(info, file.stat().st_size, md5_file(file))
+        ):
+            verified_files.append(name)
+    remote_ok = len(verified_files) == len(filenames)
     gold_rows = pq.read_table(
         snapshot_dir / "samples.parquet", columns=["sample_key", "category_name", "split"]
     ).to_pylist()
@@ -409,6 +426,7 @@ def _audit_gold(cfg, metadata, remote, snapshot_dir) -> dict[str, Any]:
         "contract_version": document["contract_version"],
         "categories": document["categories"],
         "remote_matches": remote_ok,
+        "verified_remote_objects": verified_files,
         "complete": complete,
         "indexed_samples": len(gold_rows),
         "tables": {name: artifact["row_count"] for name, artifact in document["artifacts"].items()},
@@ -467,7 +485,7 @@ def _audit_dbt(cfg, snapshot, warehouse: Path, manifest: Path, categories) -> di
 
 
 def _cold_load(
-    cfg, storage, snapshot_dir: Path, name: str, budget: LocalCacheBudgetManager
+    cfg, storage, snapshot_dir: Path, name: str, budget: LocalCacheBudgetManager, *, deep_metrics=None,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -570,11 +588,13 @@ def _cold_load(
             "validation_sample": validation.sample_key,
             "verified_shards": verified_shards,
             "geometry": geometry,
+            **({"raw_numeric_audit": verify_sample_numerics(cfg, train, deep_metrics[train.sample_key])}
+               if deep_metrics is not None else {}),
         }
 
 
 def _category(
-    cfg: VistaConfig, storage: StorageBackend, metadata, remote, name, checked_at
+    cfg: VistaConfig, storage: StorageBackend, metadata, remote, name, checked_at, *, deep=False
 ) -> dict[str, Any]:
     spec = cfg.categories.get(name)
     gates = dict.fromkeys(GATES, "NOT VERIFIED")
@@ -646,6 +666,7 @@ def _category(
                 metrics,
                 [n for n in metadata["norm"] if n.category_name == name],
                 [x for x in metadata["features"] if x.sample_pk in ids],
+                deep=deep,
             ),
         ),
     ):
@@ -673,7 +694,7 @@ def _category(
         eligible = {
             pk
             for pk, v in validation.items()
-            if v.status in ("PASS", "WARN") and not v.is_cross_split_leak
+            if is_ml_eligible_validation(v)
         }
         decoded = {
             pk
@@ -701,6 +722,9 @@ def main() -> int:
     parser.add_argument("--analytical-manifest", type=Path)
     parser.add_argument("--duckdb-path", type=Path)
     parser.add_argument("--cold-recovery", action="store_true")
+    parser.add_argument("--deep", action="store_true", help="Independently recompute numerical outputs and test cold recovery.")
+    parser.add_argument("--deep-category", action="append", choices=OFFICIAL_CATEGORIES,
+                        help="Limit deep raw-sample and cold-cache readback to these categories.")
     parser.add_argument(
         "--prepublish",
         action="store_true",
@@ -709,6 +733,10 @@ def main() -> int:
     args = parser.parse_args()
     if bool(args.analytical_manifest) != bool(args.duckdb_path):
         parser.error("--duckdb-path and --analytical-manifest must be supplied together")
+    if args.deep_category and not args.deep:
+        parser.error("--deep-category requires --deep")
+    if args.deep and args.prepublish:
+        parser.error("--deep requires a published snapshot")
     cfg = VistaConfig.load()
     storage = build_storage_backend(cfg.storage)
     checked_at = datetime.now(timezone.utc).isoformat()
@@ -720,6 +748,7 @@ def main() -> int:
     )
     report: dict[str, Any] = {
         "checked_at": checked_at,
+        "audit_level": "deep" if args.deep else "fast",
         "dataset_version": cfg.dataset_version,
         "workspace": storage.workspace_uri,
         "resources": {
@@ -742,9 +771,14 @@ def main() -> int:
     except StorageError as exc:
         report["errors"]["storage"] = str(exc)
     categories = [
-        _category(cfg, storage, metadata, remote, name, checked_at) for name in OFFICIAL_CATEGORIES
+        _category(cfg, storage, metadata, remote, name, checked_at, deep=args.deep)
+        for name in OFFICIAL_CATEGORIES
     ]
+    deep_metrics = None
     if metadata is not None:
+        if args.deep:
+            by_pk = {row.sample_pk: row for row in metadata["quality"]}
+            deep_metrics = {row.sample_key: by_pk[row.sample_pk] for row in metadata["samples"] if row.sample_pk in by_pk}
         by_name = {category["category_name"]: category for category in categories}
         unexpected = sorted(
             {sample.category_name for sample in metadata["samples"]} - by_name.keys()
@@ -788,11 +822,35 @@ def main() -> int:
     try:
         published_links = _publisher_links()
         for category in categories:
-            if category.get("source_url") not in published_links:
-                category["gates"]["Source"] = "FAIL"
-                category["evidence"]["Source"] = (
-                    "Configured URL absent from the official MVTec download page"
-                )
+            if category.get("source_url") in published_links:
+                continue
+            current = sorted(url for url in published_links
+                             if Path(urlsplit(url).path).name == category.get("source_archive_name"))
+            if len(current) != 1:
+                category["gates"]["Source"] = "BLOCKED"
+                category["evidence"]["Source"] = {
+                    "reason": "No unique category archive in current publisher listing",
+                    "legacy_probe": category["evidence"].get("Source"),
+                }
+                continue
+            current_url = current[0]
+            spec = cfg.categories[category["category_name"]]
+            probe = probe_category_source(replace(spec, url=current_url))
+            archive = next((
+                row for row in metadata["archives"] if row.category_name == spec.name
+            ), None) if metadata else None
+            category["published_source_url"] = current_url
+            if archive and probe.reachable and probe.content_length == archive.size_bytes and category["gates"]["Bronze"] == "PASS":
+                category["gates"]["Source"] = "PASS"
+                category["source_archive_bytes"] = probe.content_length
+                category["evidence"]["Source"] = {
+                    "authenticated_publisher_bytes": probe.content_length,
+                    "registered_archive_sha256": archive.sha256,
+                    "publisher_reference_sha256": None,
+                }
+            else:
+                category["gates"]["Source"] = "BLOCKED" if not probe.reachable else "FAIL"
+                category["evidence"]["Source"] = probe.error or "Current publisher archive size or durable identity differs"
     except httpx.HTTPError as exc:
         report["errors"]["source_catalog"] = f"{type(exc).__name__}: {exc}"
         for category in categories:
@@ -801,7 +859,7 @@ def main() -> int:
     if metadata is not None:
         try:
             snapshot_dir = args.snapshot_dir or resolve_latest_snapshot_dir(cfg)
-            report["gold"] = _audit_gold(cfg, metadata, remote, snapshot_dir)
+            report["gold"] = _audit_gold(cfg, metadata, remote, snapshot_dir, storage=storage)
             for category in categories:
                 if category["category_name"] in report["gold"]["categories"]:
                     category["gates"]["Gold"] = "PASS" if report["gold"]["complete"] else "PARTIAL"
@@ -823,9 +881,9 @@ def main() -> int:
                     category["gates"]["dbt"] = "PASS"
                 elif "dbt" in report["errors"]:
                     category["gates"]["dbt"] = "FAIL"
-                if args.cold_recovery:
+                if args.cold_recovery or (args.deep and (not args.deep_category or name in args.deep_category)):
                     try:
-                        cold = _cold_load(cfg, storage, snapshot_dir, name, budget)
+                        cold = _cold_load(cfg, storage, snapshot_dir, name, budget, deep_metrics=deep_metrics)
                         category["evidence"]["Recovery"] = cold
                         category["gates"]["Recovery"] = category["gates"]["ML Loader"] = "PASS"
                         prefix = silver_category_prefix(
@@ -854,6 +912,8 @@ def main() -> int:
                     except Exception as exc:
                         category["gates"]["Recovery"] = category["gates"]["ML Loader"] = "FAIL"
                         category["evidence"]["Recovery"] = f"{type(exc).__name__}: {exc}"
+                        if args.deep and isinstance(exc, (AssertionError, ValueError)):
+                            category["gates"]["Quality"] = "FAIL"
     for category in categories:
         if "postgres" in report["errors"]:
             for gate in ("Bronze", "Validate", "Silver", "Quality", "Norm", "Gold"):

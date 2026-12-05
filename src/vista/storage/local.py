@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from vista.storage.base import (
     StorageNotFoundError,
     atomic_temp_path,
     md5_file,
+    sha256_file,
 )
 from vista.storage.paths import validate_workspace_path
 
@@ -100,7 +102,10 @@ class LocalStorageBackend(StorageBackend):
         tmp = atomic_temp_path(dest)
         try:
             shutil.copy2(local_path, tmp)
-            tmp.replace(dest)
+            if overwrite:
+                tmp.replace(dest)
+            else:
+                os.link(tmp, dest)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
@@ -120,7 +125,7 @@ class LocalStorageBackend(StorageBackend):
                 path=normalized,
             )
         local_dest.parent.mkdir(parents=True, exist_ok=True)
-        if skip_if_exists and local_dest.is_file() and local_dest.stat().st_size == src.stat().st_size:
+        if skip_if_exists and local_dest.is_file() and sha256_file(local_dest) == sha256_file(src):
             return local_dest
         tmp = atomic_temp_path(local_dest)
         try:
@@ -142,6 +147,9 @@ class LocalStorageBackend(StorageBackend):
             )
         with src.open("rb") as f:
             return f.read() if max_bytes is None else f.read(max_bytes)
+
+    def _readback_sha256(self, subpath: str, expected_size: int) -> str:
+        return sha256_file(self._resolve(validate_workspace_path(subpath)))
 
     def upload_directory(
         self, local_dir: Path, dest_subpath: str, *, overwrite: bool = False

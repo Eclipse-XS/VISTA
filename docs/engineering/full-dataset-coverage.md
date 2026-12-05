@@ -47,3 +47,9 @@ python scripts/check_mvtec_coverage.py --output-dir data/warehouse/coverage/fina
 ```
 
 The recovery check uses a fresh directory for each category. It compares train samples with and without optional XYZ, loads validation and held-out evaluation samples, restores an anomalous test mask when available, and hashes the restored Silver shards. A full pass additionally requires the application's automated regression suites and successful CI for the delivery commit.
+
+## Independent numerical audit
+
+The fast audit checks metadata, contracts, row inventories and checksum identity. Add `--deep` to independently recalculate frozen normalizer statistics and all associated normalized values, then restore one representative raw training sample per category and recalculate its RGB and XYZ statistics directly. Use repeated `--deep-category` flags for a bounded sample of categories. The report keeps remote recovery gates unverified for categories outside that sample unless `--cold-recovery` was also specified.
+
+Publisher HTTPS checks establish the listed archive and its reported size. The archive registry records the SHA-256 calculated from the ingested bytes. The publisher listing does not provide a reference SHA-256.

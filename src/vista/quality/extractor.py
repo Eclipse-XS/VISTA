@@ -23,12 +23,15 @@ from vista.quality.normalization import (
     transform_sample_with_frozen_normalizer,
 )
 from vista.storage.budget import LocalCacheBudgetManager
-from vista.validation.rules import load_rgb_image, load_xyz_tiff
+from vista.validation.rules import (
+    ELIGIBLE_TRAIN_STATUSES,
+    is_ml_eligible_validation,
+    load_rgb_image,
+    load_xyz_tiff,
+    quality_supports_ml,
+)
 
 log = get_logger(__name__)
-
-ELIGIBLE_TRAIN_STATUSES: tuple[str, ...] = ("PASS", "WARN")
-
 
 @dataclass(frozen=True)
 class QualityExtractionSummary:
@@ -173,14 +176,14 @@ def extract_category_quality(
                 )
 
     # 2. Fit frozen ML normalization parameters STRICTLY on eligible `split == 'train'` samples
+    ml_scored = [
+        (sample, stats) for sample, stats in scored
+        if is_ml_eligible_validation(val_rows.get(sample.sample_pk))
+        and quality_supports_ml(stats.valid_point_ratio, stats.rgb_brightness_mean)
+    ]
     eligible_train_records: list[dict[str, Any]] = []
-    for sample_obj, st in scored:
+    for sample_obj, st in ml_scored:
         if sample_obj.split != "train":
-            continue
-        vr = val_rows.get(sample_obj.sample_pk)
-        if vr is not None and (
-            vr.status not in ELIGIBLE_TRAIN_STATUSES or vr.is_cross_split_leak
-        ):
             continue
         rec = asdict(st)
         rec.update(
@@ -190,7 +193,7 @@ def extract_category_quality(
                 "split": sample_obj.split,
                 "rgb_sha256": sample_obj.rgb_sha256,
                 "xyz_sha256": sample_obj.xyz_sha256,
-                "is_cross_split_leak": bool(vr.is_cross_split_leak) if vr else False,
+                "is_cross_split_leak": False,
             }
         )
         eligible_train_records.append(rec)
@@ -239,7 +242,7 @@ def extract_category_quality(
             )
 
             # Apply frozen training parameters to train, validation, AND test without refitting
-            for sample_obj, st in scored:
+            for sample_obj, st in ml_scored:
                 norm_vals = transform_sample_with_frozen_normalizer(
                     asdict(st),
                     bundle,
