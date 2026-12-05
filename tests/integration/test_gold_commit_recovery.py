@@ -279,10 +279,15 @@ def test_reconcile_after_remote_commit_with_lost_local_dir_and_uncommitted_db_in
         db2.engine.dispose()
 
 
-def test_detects_remote_missing_corrupted_and_digest_conflicts_fail_closed(tmp_path: Path) -> None:
+def test_detects_remote_missing_corrupted_and_digest_conflicts_fail_closed(tmp_path: Path, monkeypatch) -> None:
     """I4 + I9: Missing/corrupt remote manifest or artifacts and digest conflicts MUST fail closed."""
     cfg, storage, db, _ = _setup_mini_pipeline(tmp_path)
     snap = publish_gold_datasets(cfg=cfg, storage=storage, db=db, run_id="r1")
+    stat = storage.stat
+    with monkeypatch.context() as provider:
+        provider.setattr(storage, "stat", lambda key: None if key.endswith("/manifest.json") else stat(key))
+        check = reconcile_gold_snapshot(cfg=cfg, storage=storage, db=db, snapshot_id=snap.snapshot_id)
+        assert check.manifest_sha256 == snap.manifest_sha256
 
     # 1. Corrupt a remote Parquet artifact (same-size flip -> MD5/SHA-256 mismatch)
     remote_samples = storage.root_dir / gold_snapshot_file_path(snap.snapshot_id, "samples.parquet")

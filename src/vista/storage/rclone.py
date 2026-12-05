@@ -508,6 +508,18 @@ class RcloneStorageBackend(StorageBackend):
             )
         return results
 
+    def _find_file_in_parent(self, normalized: str, parent: str) -> RemoteObjectInfo | None:
+        matches = [
+            item for item in self.list_entries(parent, max_depth=1)
+            if not item.is_dir and item.path == normalized
+        ]
+        if len(matches) > 1:
+            raise StorageIntegrityError(
+                f"Duplicate objects for exact Drive name {normalized!r}",
+                operation="stat", path=normalized,
+            )
+        return matches[0] if matches else None
+
     def _upload_file_impl(
         self, local_path: Path, normalized_dest: str, overwrite: bool
     ) -> RemoteObjectInfo:
@@ -550,16 +562,15 @@ class RcloneStorageBackend(StorageBackend):
         try:
             try:
                 self._run_rclone(copy_args, target_path=normalized)
-            except StorageNotFoundError as exc:
+            except StorageNotFoundError:
                 parent, _, filename = normalized.rpartition("/")
-                if (
-                    self.config.backend != "gdrive" or not parent
-                    or "error reading source root directory" not in str(exc).lower()
-                ):
+                if self.config.backend != "gdrive" or not parent:
                     raise
                 info = self.stat(normalized)
                 if info is None or info.is_dir:
-                    raise
+                    info = self._find_file_in_parent(normalized, parent)
+                    if info is None:
+                        raise
                 # Drive can misresolve a file as an absent directory. Address the parent
                 # and filter to a single exact basename before verifying the downloaded bytes.
                 log.warning("gdrive_parent_scoped_download", path=normalized)
@@ -616,7 +627,9 @@ class RcloneStorageBackend(StorageBackend):
                 raise
             info = self.stat(normalized)
             if info is None or info.is_dir:
-                raise
+                info = self._find_file_in_parent(normalized, parent)
+                if info is None:
+                    raise
             self.config.local_cache_dir.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(prefix=".vista-cat-", dir=self.config.local_cache_dir) as temp:
                 selector = Path(temp) / "include.txt"

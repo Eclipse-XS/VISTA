@@ -73,6 +73,7 @@ from vista.metadata.repository import (
 from vista.quality.foreground import FG_METHOD_VERSION
 from vista.quality.normalization import NORM_VERSION, compute_train_manifest_hash
 from vista.storage.base import (
+    RemoteObjectInfo,
     StorageBackend,
     atomic_temp_path,
     interprocess_file_lock,
@@ -389,6 +390,19 @@ def export_operational_telemetry(
     return {**meta, "telemetry_dir": str(target_dir)}
 
 
+def _remote_snapshot_entries(storage: StorageBackend, snapshot_id: str) -> dict[str, RemoteObjectInfo]:
+    """Resolve exact Gold names inside the snapshot folder in one provider listing."""
+    folder = gold_snapshot_file_path(snapshot_id, "manifest.json").rsplit("/", 1)[0]
+    result = {}
+    for item in storage.list_entries(folder, max_depth=1):
+        if item.is_dir:
+            continue
+        if item.path in result:
+            raise SnapshotIntegrityError(f"Ambiguous remote Gold object name: {item.path!r}")
+        result[item.path] = item
+    return result
+
+
 def _verify_remote_staged_artifacts(
     *, storage: StorageBackend, snapshot_id: str, staged_dir: Path
 ) -> None:
@@ -398,17 +412,18 @@ def _verify_remote_staged_artifacts(
     upload may leave already-existing remote objects that --ignore-existing
     will skip on retry; never publish a manifest over unverified remote data.
     """
-    for local_file in sorted(staged_dir.iterdir()):
-        if not local_file.is_file() or local_file.name == "manifest.json":
-            continue
-        remote_path = gold_snapshot_file_path(snapshot_id, local_file.name)
-        info = None
-        for attempt in range(3):
-            info = storage.stat(remote_path)
-            if info is not None:
-                break
-            if attempt < 2:
-                time.sleep(attempt + 1)
+    files = {
+        gold_snapshot_file_path(snapshot_id, file.name): file
+        for file in sorted(staged_dir.iterdir()) if file.is_file() and file.name != "manifest.json"
+    }
+    for attempt in range(3):
+        remote = _remote_snapshot_entries(storage, snapshot_id)
+        if files.keys() <= remote.keys():
+            break
+        if attempt < 2:
+            time.sleep(attempt + 1)
+    for remote_path, local_file in files.items():
+        info = remote.get(remote_path)
         if info is None or not storage.matches_local_file(local_file, info, remote_path):
             raise SnapshotImmutabilityError(
                 f"Remote precommit integrity failure for {remote_path!r}; "
@@ -421,6 +436,7 @@ def _verify_remote_committed_snapshot(
     storage: StorageBackend,
     snapshot_id: str,
     staging_parent: Path,
+    remote_entries: dict[str, RemoteObjectInfo],
     expected_data_digest: str | None = None,
     expected_manifest_sha256: str | None = None,
     expected_dataset_version: str | None = None,
@@ -447,7 +463,7 @@ def _verify_remote_committed_snapshot(
 
     manifest_rel = gold_snapshot_file_path(snapshot_id, "manifest.json")
     try:
-        manifest_info = storage.stat(manifest_rel)
+        manifest_info = remote_entries.get(manifest_rel)
         if manifest_info is None or manifest_info.is_dir or manifest_info.size_bytes <= 0:
             raise SnapshotIntegrityError(
                 f"Remote committed manifest missing or invalid at {manifest_rel!r}"
@@ -518,7 +534,7 @@ def _verify_remote_committed_snapshot(
 
         # Download & verify schemas.json
         schemas_rel = gold_snapshot_file_path(snapshot_id, "schemas.json")
-        schemas_info = storage.stat(schemas_rel)
+        schemas_info = remote_entries.get(schemas_rel)
         if schemas_info is None or schemas_info.is_dir or schemas_info.size_bytes <= 0:
             raise SnapshotIntegrityError(f"Remote schemas.json missing for {snapshot_id!r}")
         schemas_local = verified_dir / "schemas.json"
@@ -543,7 +559,7 @@ def _verify_remote_committed_snapshot(
         # Download & verify every Parquet artifact referenced by the manifest
         for table_name, meta in sorted(artifacts.items()):
             art_rel = gold_snapshot_file_path(snapshot_id, f"{table_name}.parquet")
-            art_info = storage.stat(art_rel)
+            art_info = remote_entries.get(art_rel)
             expected_sz = int(meta["size_bytes"])
             if art_info is None or art_info.is_dir or art_info.size_bytes != expected_sz:
                 raise SnapshotIntegrityError(
@@ -601,7 +617,8 @@ def _verify_remote_matches_local_committed(
     """Verify remote committed manifest and all referenced Parquet artifacts match a verified local snapshot."""
     manifest_local = local_snapshot_dir / "manifest.json"
     manifest_rel = gold_snapshot_file_path(snapshot_id, "manifest.json")
-    manifest_info = storage.stat(manifest_rel)
+    remote_entries = _remote_snapshot_entries(storage, snapshot_id)
+    manifest_info = remote_entries.get(manifest_rel)
     if (
         manifest_info is None
         or manifest_info.is_dir
@@ -619,7 +636,7 @@ def _verify_remote_matches_local_committed(
     names = ["schemas.json", *(f"{name}.parquet" for name in sorted(manifest["artifacts"]))]
     for name in names:
         art_rel = gold_snapshot_file_path(snapshot_id, name)
-        art_info = storage.stat(art_rel)
+        art_info = remote_entries.get(art_rel)
         art_local = local_snapshot_dir / name
         if art_info is None or not storage.matches_local_file(art_local, art_info, art_rel):
             raise SnapshotIntegrityError(
@@ -670,7 +687,8 @@ def _reconcile_gold_snapshot_unlocked(
         db_manifest_sha if db_status in ("COMMITTED", "REMOTE_COMMITTED") else None
     )
 
-    remote_manifest_info = storage.stat(manifest_remote_rel) if upload_to_remote else None
+    remote_entries = _remote_snapshot_entries(storage, snapshot_id) if upload_to_remote else {}
+    remote_manifest_info = remote_entries.get(manifest_remote_rel)
     remote_has_manifest = remote_manifest_info is not None and not remote_manifest_info.is_dir
 
     # Case 1: Remote committed manifest exists -> verify fully and reconcile local + PostgreSQL
@@ -679,6 +697,7 @@ def _reconcile_gold_snapshot_unlocked(
             storage=storage,
             snapshot_id=snapshot_id,
             staging_parent=staging_root,
+            remote_entries=remote_entries,
             expected_data_digest=eff_expected_digest,
             expected_manifest_sha256=eff_expected_manifest_sha,
             expected_dataset_version=db_snap.dataset_version if db_snap is not None else None,
@@ -1692,7 +1711,7 @@ def publish_gold_datasets(
         # If a remote committed manifest already exists while DB is STAGED/REMOTE_COMMITTED/FAILED/absent,
         # reconcile safely instead of deadlocking (I3, I5, I8, I9)!
         if upload_to_remote:
-            existing_remote_manifest = storage.stat(manifest_remote_rel)
+            existing_remote_manifest = _remote_snapshot_entries(storage, snapshot_id).get(manifest_remote_rel)
             if existing_remote_manifest is not None and not existing_remote_manifest.is_dir:
                 rec = _reconcile_gold_snapshot_unlocked(
                     cfg=cfg,
